@@ -43,6 +43,7 @@ set(METAL_SHADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/av1_intra.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/gpu_intra_part.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/svt_sad_loop.metal"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/svt_cdef_search.metal"
 )
 
 set(METAL_AIR_DIR "${CMAKE_BINARY_DIR}/metal_air")
@@ -85,6 +86,7 @@ add_library(metalav1_core STATIC
     src/backend/metal_backend.mm
     src/backend/svt_me_pipeline.mm
     src/backend/svt_exact_hme.mm
+    src/backend/svt_exact_cdef.mm
     src/backend/scheduler.cpp
     src/encoder/cpu_kernels.cpp
     src/encoder/svt_capture.cpp
@@ -217,6 +219,11 @@ if(METALAV1_ENABLE_TESTS)
         target_compile_options(metalav1_sad_loop_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
         add_test(NAME metalav1_hme_exact COMMAND metalav1_sad_loop_tests)
         set_tests_properties(metalav1_hme_exact PROPERTIES SKIP_RETURN_CODE 77)
+        add_executable(metalav1_cdef_search_tests tests/test_cdef_search.cpp)
+        target_link_libraries(metalav1_cdef_search_tests PRIVATE metalav1_core metalav1_svt_ref)
+        target_compile_options(metalav1_cdef_search_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
+        add_test(NAME metalav1_cdef_exact COMMAND metalav1_cdef_search_tests)
+        set_tests_properties(metalav1_cdef_exact PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME metalav1_exact_me_encode
                  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_exact_me.sh" "$<TARGET_FILE_DIR:metalav1_sad_loop_tests>/metalav1_enc")
         set_tests_properties(metalav1_exact_me_encode PROPERTIES SKIP_RETURN_CODE 77)

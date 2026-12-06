@@ -47,6 +47,255 @@ index 4d0b098..1ca5ed0 100644
  
  file(GLOB API_HEADERS ${PROJECT_SOURCE_DIR}/Source/API/*.h)
  set_target_properties(SvtAv1Enc PROPERTIES PUBLIC_HEADER "${API_HEADERS}")
+diff --git a/Source/Lib/Codec/cdef_process.c b/Source/Lib/Codec/cdef_process.c
+index 84670a4..1732be6 100644
+--- a/Source/Lib/Codec/cdef_process.c
++++ b/Source/Lib/Codec/cdef_process.c
+@@ -27,6 +27,11 @@
+ #include "pcs.h"
+ #include "resize.h"
+ #include "super_res.h"
++#ifdef METALAV1_ENABLE
++#include <stdio.h>
++#include <string.h>
++#include "metalav1/svt_cdef_bridge.h"
++#endif
+ 
+ static void set_unscaled_input_16bit(PictureControlSet* pcs) {
+     EbPictureBufferDesc* input_pic  = pcs->ppcs->enhanced_unscaled_pic;
+@@ -263,6 +268,120 @@ EbErrorType svt_aom_cdef_context_ctor(EbThreadContext* thread_ctx, const EbEncHa
+ 
+ #define default_mse_uv 1040400
+ 
++#ifdef METALAV1_ENABLE
++// ---- Exact GPU CDEF search (see include/metalav1/svt_cdef_bridge.h) ----
++static int mav1_cdef_verify_flag = -1;
++static int mav1_cdef_verify(void) {
++    if (mav1_cdef_verify_flag < 0) {
++        const char* e         = getenv("METALAV1_CDEF_VERIFY");
++        mav1_cdef_verify_flag = e ? atoi(e) : 0;
++    }
++    return mav1_cdef_verify_flag;
++}
++
++void metalav1_exact_cdef_submit(PictureControlSet* pcs) {
++    PictureParentControlSet* ppcs = pcs->ppcs;
++    SequenceControlSet*      scs  = pcs->scs;
++    CdefSearchControls*      c    = &ppcs->cdef_search_ctrls;
++    if (!metalav1_cdef_exact_enabled()) {
++        return;
++    }
++    // Only the configurations whose CPU search cdef_seg_search() runs and the GPU reproduces: 8-bit
++    // 4:2:0, 64x64 superblocks, an 8x8-aligned frame.
++    if (!scs->seq_header.cdef_level || !ppcs->cdef_level || c->use_reference_cdef_fs ||
++        c->qp_strength_level == CDEF_QP_STRENGTH_YUV || SVT_EFFECTIVE_IS_16BIT_PIPELINE(scs->is_16bit_pipeline) ||
++        scs->seq_header.sb_size != BLOCK_64X64 || scs->subsampling_x != 1 || scs->subsampling_y != 1) {
++        return;
++    }
++    Av1Common* cm = ppcs->av1_cm;
++    const int  n1 = c->first_pass_fs_num;
++    const int  ns = n1 + c->default_second_pass_fs_num;
++    if (ns <= 0 || ns > METALAV1_CDEF_MAX_STRENGTHS || (cm->mi_rows & 1) || (cm->mi_cols & 1)) {
++        return;
++    }
++    MetalAv1CdefFrame f;
++    memset(&f, 0, sizeof(f));
++    int any_luma = 0;
++    for (int gi = 0; gi < ns; gi++) {
++        const int st = gi < n1 ? c->default_first_pass_fs[gi] : c->default_second_pass_fs[gi - n1];
++        const int uv = gi < n1 ? c->default_first_pass_fs_uv[gi] : c->default_second_pass_fs_uv[gi - n1];
++        if (st < 0 || st >= TOTAL_STRENGTHS) {
++            return;
++        }
++        f.strength[gi]   = (uint8_t)st;
++        f.uv_enabled[gi] = uv != -1;
++        any_luma |= st != 0;
++    }
++    // The CPU search derives the block directions at its first non-zero luma strength; without one it
++    // leaves them untouched, which the GPU path would not reproduce.
++    if (!any_luma) {
++        return;
++    }
++    EbPictureBufferDesc* recon_pic;
++    svt_aom_get_recon_pic(pcs, &recon_pic, false);
++    EbPictureBufferDesc* input_pic = ppcs->enhanced_pic;
++
++    f.picture_number = ppcs->picture_number;
++    for (int pli = 0; pli < 3; pli++) {
++        f.rec[pli]        = pcs->cdef_input_recon[pli];
++        f.src[pli]        = pcs->cdef_input_source[pli];
++        f.rec_stride[pli] = pli == 0 ? recon_pic->y_stride : (pli == 1 ? recon_pic->u_stride : recon_pic->v_stride);
++        f.src_stride[pli] = pli == 0 ? input_pic->y_stride : (pli == 1 ? input_pic->u_stride : input_pic->v_stride);
++    }
++    f.mi_rows       = cm->mi_rows;
++    f.mi_cols       = cm->mi_cols;
++    f.nvfb          = (cm->mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
++    f.nhfb          = (cm->mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
++    f.num_strengths = (uint32_t)ns;
++    f.damping       = 3 + (ppcs->frm_hdr.quantization_params.base_q_idx >> 6);
++    f.luma_sub      = MIN(c->subsampling_factor, 4);
++
++    const uint32_t nfb  = f.nvfb * f.nhfb;
++    uint64_t*      mask = (uint64_t*)malloc(nfb * sizeof(uint64_t));
++    if (!mask) {
++        return;
++    }
++    CdefList dlist[MI_SIZE_128X128 * MI_SIZE_128X128];
++    for (uint32_t fbr = 0; fbr < f.nvfb; fbr++) {
++        for (uint32_t fbc = 0; fbc < f.nhfb; fbc++) {
++            const int32_t cnt = svt_sb_compute_cdef_list(
++                pcs, cm, MI_SIZE_64X64 * fbr, MI_SIZE_64X64 * fbc, dlist, BLOCK_64X64);
++            uint64_t m = 0;
++            for (int32_t bi = 0; bi < cnt; bi++) {
++                m |= 1ull << (dlist[bi].by * 8 + dlist[bi].bx);
++            }
++            mask[fbr * f.nhfb + fbc] = m;
++        }
++    }
++    f.fb_mask = mask;
++    metalav1_cdef_submit(&f);
++    free(mask);
++}
++
++// The mse_seg entries cdef_seg_search() would write for one filter block, from the GPU's SSEs.
++static void mav1_cdef_mse(const CdefSearchControls* c, const MetalAv1CdefFb* g,
++                          uint64_t out[2][TOTAL_STRENGTHS]) {
++    const int n1 = c->first_pass_fs_num;
++    const int ns = n1 + c->default_second_pass_fs_num;
++    for (int pli = 0; pli < 3; pli++) {
++        const uint64_t sf = pli ? 1 : MIN(c->subsampling_factor, 4);  // the capped factor per block size
++        for (int gi = 0; gi < ns; gi++) {
++            const int uv = gi < n1 ? c->default_first_pass_fs_uv[gi] : c->default_second_pass_fs_uv[gi - n1];
++            if (pli && uv == -1) {
++                out[1][gi] = default_mse_uv * 64;
++                continue;
++            }
++            const uint64_t m = (uint64_t)g->sse[pli * ns + gi] * sf;
++            if (pli < 2) {
++                out[pli][gi] = m;
++            } else {
++                out[1][gi] += m;
++            }
++        }
++    }
++}
++#endif
++
+ static uint64_t compute_cdef_dist(const EbByte dst, int32_t doffset, int32_t dstride, const uint8_t* src,
+                                   const CdefList* dlist, int32_t cdef_count, BlockSize bsize, int32_t coeff_shift,
+                                   uint8_t subsampling_factor, bool is_16bit) {
+@@ -415,6 +534,26 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
+             }
+             pcs->skip_cdef_seg[fb_idx] = 0;
+ 
++#ifdef METALAV1_ENABLE
++            MetalAv1CdefFb mav1_fb;
++            const int      mav1_gpu = !is_16bit && metalav1_cdef_fetch(ppcs->picture_number, fb_idx, &mav1_fb);
++            if (mav1_gpu && !mav1_cdef_verify()) {
++                uint64_t  mse[2][TOTAL_STRENGTHS];
++                const int ns = first_pass_fs_num + default_second_pass_fs_num;
++                mav1_cdef_mse(cdef_ctrls, &mav1_fb, mse);
++                for (int gi = 0; gi < ns; gi++) {
++                    pcs->mse_seg[0][fb_idx][gi] = mse[0][gi];
++                    pcs->mse_seg[1][fb_idx][gi] = mse[1][gi];
++                }
++                for (int32_t bi = 0; bi < cdef_count; bi++) {
++                    const int by                            = dlist[bi].by;
++                    const int bx                            = dlist[bi].bx;
++                    pcs->cdef_dir_data[fb_idx].dir[by][bx] = mav1_fb.dir[by * 8 + bx];
++                    pcs->cdef_dir_data[fb_idx].var[by][bx] = mav1_fb.var[by * 8 + bx];
++                }
++                continue;
++            }
++#endif
+             int32_t toff = CDEF_VBORDER * (fbr != 0);
+             int32_t loff = CDEF_HBORDER * (fbc != 0);
+             int32_t boff = CDEF_VBORDER * ((int32_t)fbr + vb_step < nvfb);
+@@ -661,6 +800,33 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
+                     }
+                 }
+             }
++#ifdef METALAV1_ENABLE
++            if (mav1_gpu) {  // METALAV1_CDEF_VERIFY: the CPU searched; compare with the GPU result
++                uint64_t  mse[2][TOTAL_STRENGTHS];
++                const int ns = first_pass_fs_num + default_second_pass_fs_num;
++                mav1_cdef_mse(cdef_ctrls, &mav1_fb, mse);
++                int mism = 0;
++                for (int gi = 0; gi < ns; gi++) {
++                    mism |= pcs->mse_seg[0][fb_idx][gi] != mse[0][gi] || pcs->mse_seg[1][fb_idx][gi] != mse[1][gi];
++                }
++                for (int32_t bi = 0; bi < cdef_count; bi++) {
++                    const int by = dlist[bi].by;
++                    const int bx = dlist[bi].bx;
++                    mism |= (*dir)[by][bx] != mav1_fb.dir[by * 8 + bx] || (*var)[by][bx] != mav1_fb.var[by * 8 + bx];
++                }
++                if (mism && mav1_cdef_verify() >= 2) {
++                    fprintf(stderr,
++                            "[MetalAV1 CDEF verify] pic %llu fb %u: cpu y0 %llu gpu %llu, cpu uv0 %llu gpu %llu\n",
++                            (unsigned long long)ppcs->picture_number,
++                            fb_idx,
++                            (unsigned long long)pcs->mse_seg[0][fb_idx][0],
++                            (unsigned long long)mse[0][0],
++                            (unsigned long long)pcs->mse_seg[1][fb_idx][0],
++                            (unsigned long long)mse[1][0]);
++                }
++                metalav1_cdef_count_verify(mism);
++            }
++#endif
+         }
+     }
+ }
+@@ -705,6 +871,9 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
+ 
+     pcs->tot_seg_searched_cdef++;
+     if (pcs->tot_seg_searched_cdef == pcs->cdef_segments_total_count) {
++#ifdef METALAV1_ENABLE
++        metalav1_cdef_release(ppcs->picture_number);
++#endif
+         pcs->cdef_dist_dev = -1;
+         if (scs->seq_header.cdef_level && pcs->ppcs->cdef_level) {
+             finish_cdef_search(pcs);
+diff --git a/Source/Lib/Codec/cdef_process.h b/Source/Lib/Codec/cdef_process.h
+index febc647..3564087 100644
+--- a/Source/Lib/Codec/cdef_process.h
++++ b/Source/Lib/Codec/cdef_process.h
+@@ -23,4 +23,10 @@ EbErrorType svt_aom_cdef_context_ctor(EbThreadContext* thread_ctx, const EbEncHa
+ 
+ THREAD_FUNC_RETURN svt_aom_cdef_kernel(void* input_ptr);
+ 
++#ifdef METALAV1_ENABLE
++struct PictureControlSet;
++// MetalAV1: submit the frame's CDEF strength search to the GPU once its deblocked recon is final.
++void metalav1_exact_cdef_submit(struct PictureControlSet* pcs);
++#endif
++
+ #endif
+diff --git a/Source/Lib/Codec/dlf_process.c b/Source/Lib/Codec/dlf_process.c
+index 2d995c7..387b6ab 100644
+--- a/Source/Lib/Codec/dlf_process.c
++++ b/Source/Lib/Codec/dlf_process.c
+@@ -21,6 +21,9 @@
+ #include "pcs.h"
+ #include "aom_dsp_rtcd.h"
+ #include "pic_operators.h"
++#ifdef METALAV1_ENABLE
++#include "cdef_process.h"
++#endif
+ 
+ static void dlf_context_dctor(EbPtr p) {
+     EbThreadContext* thread_ctx = (EbThreadContext*)p;
+@@ -160,6 +163,11 @@ EbErrorType svt_aom_dlf_kernel_iter(void* context) {
+         }
+     }
+ 
++#ifdef METALAV1_ENABLE
++    // Exact GPU CDEF search: the recon is final here, so the GPU can search the whole frame while
++    // the CDEF segment jobs below are queued (they read the results, or search on the CPU).
++    metalav1_exact_cdef_submit(pcs);
++#endif
+     pcs->cdef_segments_column_count = scs->cdef_segment_column_count;
+     pcs->cdef_segments_row_count    = scs->cdef_segment_row_count;
+     pcs->cdef_segments_total_count  = (uint16_t)(pcs->cdef_segments_column_count * pcs->cdef_segments_row_count);
 diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
 index f367dff..99a8023 100644
 --- a/Source/Lib/Codec/enc_dec_process.c
