@@ -544,44 +544,433 @@ index af34d10..ee51b44 100644
  }
  
 diff --git a/Source/Lib/Codec/me_process.c b/Source/Lib/Codec/me_process.c
-index 1d4d2d0..7449a56 100644
+index 1d4d2d0..fbb2747 100644
 --- a/Source/Lib/Codec/me_process.c
 +++ b/Source/Lib/Codec/me_process.c
-@@ -33,6 +33,9 @@
+@@ -33,6 +33,10 @@
  #include "firstpass.h"
  #include "initial_rc_process.h"
  #include "enc_mode_config.h"
 +#ifdef METALAV1_ENABLE
 +#include "metalav1/svt_me_bridge.h"
++#include "metalav1/svt_hme_bridge.h"
 +#endif
  
  /* --32x32-
  |00||01|
-@@ -268,6 +271,9 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
+@@ -268,6 +272,10 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
                              pcs->me_processed_b64_count++;
                              // We need to finish ME for all SBs to do GM
                              if (pcs->me_processed_b64_count == pcs->b64_total_count) {
 +#ifdef METALAV1_ENABLE
 +                                metalav1_svt_release_frame_me(pcs->picture_number);
++                                metalav1_hme_release(pcs->picture_number);
 +#endif
  #if CONFIG_ENABLE_GLOBAL_MOTION
                                  if (pcs->gm_ctrls.enabled && (!pcs->gm_ctrls.pp_enabled || pcs->gm_pp_detected)) {
                                      svt_aom_global_motion_estimation(pcs, input_pic);
 diff --git a/Source/Lib/Codec/motion_estimation.c b/Source/Lib/Codec/motion_estimation.c
-index d395874..337b270 100644
+index d395874..e738081 100644
 --- a/Source/Lib/Codec/motion_estimation.c
 +++ b/Source/Lib/Codec/motion_estimation.c
-@@ -29,6 +29,9 @@
+@@ -29,6 +29,22 @@
  #include "svt_log.h"
  #include "resize.h"
  #include "enc_mode_config.h"
 +#ifdef METALAV1_ENABLE
 +#include "metalav1/svt_me_bridge.h"
++#include "metalav1/svt_hme_bridge.h"
++#include <stdatomic.h>
++// Exact GPU HME: the picture/64x64 block this thread's open-loop ME is working on (UINT64_MAX = none).
++static __thread uint64_t mav1_hme_pic = UINT64_MAX;
++static __thread uint32_t mav1_hme_sb  = 0;
++static int               mav1_hme_verify_flag = -1;
++static int               mav1_hme_verify(void) {
++    if (mav1_hme_verify_flag < 0) {
++        const char* e        = getenv("METALAV1_HME_VERIFY");
++        mav1_hme_verify_flag = e ? atoi(e) : 0;
++    }
++    return mav1_hme_verify_flag;
++}
 +#endif
  
  /********************************************
   * Constants
-@@ -2967,6 +2970,39 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
+@@ -825,6 +841,29 @@ static void sixteenth_sad_loop(MeContext* me_ctx, EbPictureBufferDesc* ref_pic,
+                                uint32_t block_width, uint32_t block_height, uint64_t* best_sad, int16_t* x, int16_t* y,
+                                uint8_t skip_search_line, int16_t sa_width, int16_t sa_height) {
+     const bool full = me_ctx->hme_search_method == FULL_SAD_SEARCH;
++#ifdef METALAV1_ENABLE
++    MetalAv1SadLoopJob mav1_key;
++    int                mav1_hit = 0;
++    if (mav1_hme_pic != UINT64_MAX) {
++        mav1_key.src              = &me_ctx->sixteenth_b64_buffer[0];
++        mav1_key.ref              = &ref_pic->y_buffer[search_region_index];
++        mav1_key.src_stride       = full ? me_ctx->sixteenth_b64_buffer_stride : me_ctx->sixteenth_b64_buffer_stride * 2;
++        mav1_key.ref_stride       = full ? ref_pic->y_stride : ref_pic->y_stride * 2;
++        mav1_key.src_stride_raw   = ref_pic->y_stride;
++        mav1_key.block_w          = (uint16_t)block_width;
++        mav1_key.block_h          = (uint16_t)(full ? block_height : block_height >> 1);
++        mav1_key.sa_w             = sa_width;
++        mav1_key.sa_h             = sa_height;
++        mav1_key.skip_search_line = skip_search_line;
++        mav1_key.sb_index         = mav1_hme_sb;
++        mav1_hit                  = metalav1_hme_lookup(mav1_hme_pic, &mav1_key, best_sad, x, y);
++        if (mav1_hit && !mav1_hme_verify()) {
++            return;
++        }
++    }
++    const uint64_t mav1_gpu_sad = *best_sad;
++    const int16_t  mav1_gpu_x = *x, mav1_gpu_y = *y;
++#endif
+ #if EN_AVX512_SUPPORT
+     const uint16_t* sea = full ? ref_pic->sea_full : ref_pic->sea_sub;
+     if (svt_aom_use_avx512 && sea && block_width == 16 && block_height == 16 &&
+@@ -860,6 +899,22 @@ static void sixteenth_sad_loop(MeContext* me_ctx, EbPictureBufferDesc* ref_pic,
+                         skip_search_line,
+                         sa_width,
+                         sa_height);
++#ifdef METALAV1_ENABLE
++    if (mav1_hit) {
++        const int mism = *best_sad != mav1_gpu_sad || *x != mav1_gpu_x || *y != mav1_gpu_y;
++        metalav1_hme_count_verify(mism);
++        static _Atomic int printed = 0;
++        if (mism && mav1_hme_verify_flag >= 2 && atomic_fetch_add(&printed, 1) < 12) {
++            fprintf(stderr,
++                    "[HME verify] pic=%llu sb=%u blk=%ux%u sa=%dx%d skip=%u strides=%u/%u/%u cpu=(%llu,%d,%d) "
++                    "gpu=(%llu,%d,%d)\n",
++                    (unsigned long long)mav1_hme_pic, mav1_hme_sb, mav1_key.block_w, mav1_key.block_h,
++                    mav1_key.sa_w, mav1_key.sa_h, mav1_key.skip_search_line, mav1_key.src_stride,
++                    mav1_key.ref_stride, mav1_key.src_stride_raw, (unsigned long long)*best_sad, *x, *y,
++                    (unsigned long long)mav1_gpu_sad, mav1_gpu_x, mav1_gpu_y);
++        }
++    }
++#endif
+ }
+ 
+ // Perform HME Level 0 for one 64x64 block on the given picture
+@@ -2341,6 +2396,320 @@ static void init_zz_sad(PictureParentControlSet* pcs, MeContext* me_ctx, uint32_
+     }
+ }
+ 
++#ifdef METALAV1_ENABLE
++// ---- Exact GPU HME: enumerate the pre-HME / HME level-0 window searches of one picture ----
++// The window arithmetic below repeats prehme_core() and hme_level_0() verbatim; the searches depend
++// only on picture geometry, reference distance and the ME configuration, never on earlier results,
++// so they can all be computed ahead of ME. A job that does not match the real call exactly is never
++// looked up (the CPU kernel then runs), so a divergence here costs speed, not correctness.
++typedef struct {
++    MetalAv1SadLoopJob* jobs;
++    uint32_t            n, cap;
++} Mav1JobList;
++
++static void mav1_push_job(Mav1JobList* l, const MetalAv1SadLoopJob* j) {
++    if (l->n == l->cap) {
++        uint32_t            cap = l->cap ? l->cap * 2 : 4096;
++        MetalAv1SadLoopJob* nj  = (MetalAv1SadLoopJob*)realloc(l->jobs, cap * sizeof(*nj));
++        if (!nj) {
++            return;
++        }
++        l->jobs = nj;
++        l->cap  = cap;
++    }
++    l->jobs[l->n++] = *j;
++}
++
++static void mav1_sixteenth_job(Mav1JobList* l, const MeContext* me_ctx, const EbPictureBufferDesc* src16,
++                               const uint8_t* src, EbPictureBufferDesc* ref16, int32_t search_region_index,
++                               uint32_t block_width, uint32_t block_height, uint8_t skip_search_line,
++                               int16_t sa_width, int16_t sa_height, uint32_t sb_index) {
++    const bool         full = me_ctx->hme_search_method == FULL_SAD_SEARCH;
++    MetalAv1SadLoopJob j;
++    j.src              = src;
++    j.ref              = &ref16->y_buffer[search_region_index];
++    j.src_stride       = full ? src16->y_stride : src16->y_stride * 2;
++    j.ref_stride       = full ? ref16->y_stride : ref16->y_stride * 2;
++    j.src_stride_raw   = ref16->y_stride;
++    j.block_w          = (uint16_t)block_width;
++    j.block_h          = (uint16_t)(full ? block_height : block_height >> 1);
++    j.sa_w             = sa_width;
++    j.sa_h             = sa_height;
++    j.skip_search_line = skip_search_line;
++    j.sb_index         = sb_index;
++    mav1_push_job(l, &j);
++}
++
++// prehme_core() window.
++static void mav1_prehme_job(Mav1JobList* l, const MeContext* me_ctx, const EbPictureBufferDesc* src16,
++                            const uint8_t* src, int16_t org_x, int16_t org_y, uint32_t sb_width, uint32_t sb_height,
++                            EbPictureBufferDesc* sixteenth_ref_pic_ptr, int16_t search_area_width,
++                            int16_t search_area_height, uint32_t sb_index) {
++    int16_t pad_width            = (int16_t)(sixteenth_ref_pic_ptr->border) - 1;
++    int16_t pad_height           = pad_width;
++    int16_t x_search_area_origin = -(int16_t)(search_area_width >> 1);
++    int16_t y_search_area_origin = -(int16_t)(search_area_height >> 1);
++    x_search_area_origin = ((org_x + x_search_area_origin) < -pad_width) ? -pad_width - org_x : x_search_area_origin;
++    search_area_width    = ((org_x + x_search_area_origin) < -pad_width)
++           ? search_area_width - (-pad_width - (org_x + x_search_area_origin))
++           : search_area_width;
++    x_search_area_origin = ((org_x + x_search_area_origin) > (int16_t)sixteenth_ref_pic_ptr->width - 1)
++        ? x_search_area_origin - ((org_x + x_search_area_origin) - ((int16_t)sixteenth_ref_pic_ptr->width - 1))
++        : x_search_area_origin;
++    search_area_width = ((org_x + x_search_area_origin + search_area_width) > (int16_t)sixteenth_ref_pic_ptr->width)
++        ? MAX(1,
++              search_area_width -
++                  ((org_x + x_search_area_origin + search_area_width) - (int16_t)sixteenth_ref_pic_ptr->width))
++        : search_area_width;
++    y_search_area_origin = ((org_y + y_search_area_origin) < -pad_height) ? -pad_height - org_y : y_search_area_origin;
++    search_area_height   = ((org_y + y_search_area_origin) < -pad_height)
++          ? search_area_height - (-pad_height - (org_y + y_search_area_origin))
++          : search_area_height;
++    y_search_area_origin = ((org_y + y_search_area_origin) > (int16_t)sixteenth_ref_pic_ptr->height - 1)
++        ? y_search_area_origin - ((org_y + y_search_area_origin) - ((int16_t)sixteenth_ref_pic_ptr->height - 1))
++        : y_search_area_origin;
++    search_area_height = (org_y + y_search_area_origin + search_area_height > (int16_t)sixteenth_ref_pic_ptr->height)
++        ? MAX(1,
++              search_area_height -
++                  ((org_y + y_search_area_origin + search_area_height) - (int16_t)sixteenth_ref_pic_ptr->height))
++        : search_area_height;
++    const int16_t x_top_left_search_region = (org_x) + x_search_area_origin;
++    const int16_t y_top_left_search_region = (org_y) + y_search_area_origin;
++    const int32_t search_region_index = x_top_left_search_region +
++        y_top_left_search_region * sixteenth_ref_pic_ptr->y_stride;
++    mav1_sixteenth_job(l,
++                       me_ctx,
++                       src16,
++                       src,
++                       sixteenth_ref_pic_ptr,
++                       search_region_index,
++                       sb_width,
++                       sb_height,
++                       me_ctx->prehme_ctrl.skip_search_line,
++                       search_area_width,
++                       search_area_height,
++                       sb_index);
++}
++
++// hme_level_0() window.
++static void mav1_hme_l0_job(Mav1JobList* l, const MeContext* me_ctx, const EbPictureBufferDesc* src16,
++                            const uint8_t* src, int16_t org_x, int16_t org_y, uint32_t block_width,
++                            uint32_t block_height, int16_t sa_width, int16_t sa_height,
++                            EbPictureBufferDesc* sixteenth_ref_pic_ptr, uint32_t sr_w, uint32_t sr_h,
++                            uint32_t sb_index) {
++    sa_width                         = (int16_t)((sa_width + 7) & ~0x07);
++    int16_t pad_width                = (int16_t)(sixteenth_ref_pic_ptr->border) - 1;
++    int16_t pad_height               = pad_width;
++    int16_t x_search_region_distance = sa_width * sr_w;
++    int16_t y_search_region_distance = sa_height * sr_h;
++    int16_t sa_origin_x              = -(int16_t)((sa_width * me_ctx->num_hme_sa_w) >> 1) + x_search_region_distance;
++    int16_t sa_origin_y              = -(int16_t)((sa_height * me_ctx->num_hme_sa_h) >> 1) + y_search_region_distance;
++    if (((org_x + sa_origin_x) < -pad_width)) {
++        sa_origin_x = -pad_width - org_x;
++        sa_width    = sa_width - (-pad_width - (org_x + sa_origin_x));
++    }
++    if (((org_x + sa_origin_x) > (int16_t)sixteenth_ref_pic_ptr->width - 1)) {
++        sa_origin_x = sa_origin_x - ((org_x + sa_origin_x) - ((int16_t)sixteenth_ref_pic_ptr->width - 1));
++    }
++    if (((org_x + sa_origin_x + sa_width) > (int16_t)sixteenth_ref_pic_ptr->width)) {
++        sa_width = MAX(1, sa_width - ((org_x + sa_origin_x + sa_width) - (int16_t)sixteenth_ref_pic_ptr->width));
++    }
++    sa_width = (sa_width < 8) ? sa_width : sa_width & ~0x07;
++    if (((org_y + sa_origin_y) < -pad_height)) {
++        sa_origin_y = -pad_height - org_y;
++        sa_height   = sa_height - (-pad_height - (org_y + sa_origin_y));
++    }
++    if (((org_y + sa_origin_y) > (int16_t)sixteenth_ref_pic_ptr->height - 1)) {
++        sa_origin_y = sa_origin_y - ((org_y + sa_origin_y) - ((int16_t)sixteenth_ref_pic_ptr->height - 1));
++    }
++    if ((org_y + sa_origin_y + sa_height > (int16_t)sixteenth_ref_pic_ptr->height)) {
++        sa_height = MAX(1, sa_height - ((org_y + sa_origin_y + sa_height) - (int16_t)sixteenth_ref_pic_ptr->height));
++    }
++    const int16_t x_top_left_search_region = (org_x) + sa_origin_x;
++    const int16_t y_top_left_search_region = (org_y) + sa_origin_y;
++    const int32_t search_region_index = x_top_left_search_region +
++        y_top_left_search_region * sixteenth_ref_pic_ptr->y_stride;
++    mav1_sixteenth_job(l,
++                       me_ctx,
++                       src16,
++                       src,
++                       sixteenth_ref_pic_ptr,
++                       search_region_index,
++                       block_width,
++                       block_height,
++                       0,
++                       sa_width,
++                       sa_height,
++                       sb_index);
++}
++
++// Called from the picture-decision hook with a MeContext configured by svt_aom_sig_deriv_me().
++// Returns 1 if the picture's searches were queued on the GPU.
++int metalav1_exact_hme_submit(PictureParentControlSet* pcs, MeContext* me_ctx) {
++    if (!me_ctx->enable_hme_flag || !me_ctx->enable_hme_level0_flag || pcs->pa_ref_pic_wrapper == NULL) {
++        return 0;
++    }
++    EbPaReferenceObject* pa = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
++    if (!pa || !pa->input_padded_pic || !pa->sixteenth_downsampled_picture_ptr) {
++        return 0;
++    }
++    EbPictureBufferDesc* input_ptr = pa->input_padded_pic;
++    EbPictureBufferDesc* src16     = pa->sixteenth_downsampled_picture_ptr;
++    const uint8_t        nref[2]   = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
++
++    MetalAv1PlaneDesc    planes[1 + METALAV1_SVT_MAX_TOTAL_REFS];
++    uint32_t             num_planes = 0;
++    EbPictureBufferDesc* ref16[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
++    uint16_t             dist[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
++    planes[num_planes++] = (MetalAv1PlaneDesc){
++        src16->y_buffer, src16->width, src16->height, src16->y_stride, src16->border};
++    for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST; ++li) {
++        for (uint8_t ri = 0; ri < nref[li]; ++ri) {
++            if (ri >= REF_LIST_MAX_DEPTH || ri >= METALAV1_SVT_MAX_REFS_PER_LIST ||
++                num_planes >= 1 + METALAV1_SVT_MAX_TOTAL_REFS || !pcs->ref_pa_pic_ptr_array[li][ri]) {
++                return 0;
++            }
++            EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
++            if (!robj || !robj->sixteenth_downsampled_picture_ptr) {
++                return 0;
++            }
++            ref16[li][ri]        = robj->sixteenth_downsampled_picture_ptr;
++            dist[li][ri]         = (uint16_t)ABS((int64_t)pcs->picture_number - (int64_t)robj->picture_number);
++            planes[num_planes++] = (MetalAv1PlaneDesc){ref16[li][ri]->y_buffer,
++                                                       ref16[li][ri]->width,
++                                                       ref16[li][ri]->height,
++                                                       ref16[li][ri]->y_stride,
++                                                       ref16[li][ri]->border};
++        }
++    }
++
++    const uint16_t aligned_width  = (uint16_t)ALIGN_POWER_OF_TWO(input_ptr->width, 3);
++    const uint16_t aligned_height = (uint16_t)ALIGN_POWER_OF_TWO(input_ptr->height, 3);
++    const uint32_t sbs_x          = (pcs->aligned_width + BLOCK_SIZE_64 - 1) / BLOCK_SIZE_64;
++    const uint32_t sbs_y          = (pcs->aligned_height + BLOCK_SIZE_64 - 1) / BLOCK_SIZE_64;
++    const SearchAreaMinMax base_hme_sa = me_ctx->hme_l0_sa;
++    Mav1JobList            l           = {NULL, 0, 0};
++    static int             kinds       = -1;  // benchmarking: 1 = pre-HME only, 2 = HME L0 only, 3 = both
++    if (kinds < 0) {
++        const char* e = getenv("METALAV1_HME_KINDS");
++        kinds         = e ? atoi(e) : 3;
++    }
++    // Full-resolution references for the zero-motion SADs (as me_process.c sets them up).
++    bool have_full = input_ptr->y_buffer != NULL;
++    me_ctx->num_of_list_to_search       = MAX_NUM_OF_REF_PIC_LIST;
++    me_ctx->num_of_ref_pic_to_search[0] = nref[0];
++    me_ctx->num_of_ref_pic_to_search[1] = nref[1];
++    me_ctx->temporal_layer_index        = pcs->temporal_layer_index;
++    for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST; ++li) {
++        for (uint8_t ri = 0; ri < nref[li]; ++ri) {
++            EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
++            me_ctx->me_ds_ref_array[li][ri].picture_ptr = robj->input_padded_pic;
++            have_full &= robj->input_padded_pic != NULL;
++        }
++    }
++    if (nref[0] == 0) {
++        have_full = false;
++    }
++
++    for (uint32_t sy = 0; sy < sbs_y; ++sy) {
++        for (uint32_t sx = 0; sx < sbs_x; ++sx) {
++            const uint32_t b64_index    = sx + sy * sbs_x;
++            const uint32_t org_x        = sx * BLOCK_SIZE_64;
++            const uint32_t org_y        = sy * BLOCK_SIZE_64;
++            if (org_x >= aligned_width || org_y >= aligned_height) {
++                continue;
++            }
++            const uint32_t block_width  = (aligned_width - org_x) < BLOCK_SIZE_64 ? aligned_width - org_x
++                                                                                  : BLOCK_SIZE_64;
++            const uint32_t block_height = (aligned_height - org_y) < BLOCK_SIZE_64 ? aligned_height - org_y
++                                                                                   : BLOCK_SIZE_64;
++            const uint8_t* src          = &src16->y_buffer[(org_y >> 2) * src16->y_stride + (org_x >> 2)];
++            // Predict SVT's zero-motion early exits and zz-based reference pruning exactly as
++            // hme_b64() will (same functions, same inputs), and skip searches it will not make.
++            for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST; ++li) {
++                for (uint8_t ri = 0; ri < REF_LIST_MAX_DEPTH; ++ri) {
++                    me_ctx->search_results[li][ri].do_ref = 1;
++                    me_ctx->zz_sad[li][ri]                = (uint32_t)~0;
++                }
++            }
++            if (have_full && (me_ctx->me_early_exit_th || me_ctx->me_safe_limit_zz_th)) {
++                me_ctx->b64_src_ptr    = &input_ptr->y_buffer[org_y * input_ptr->y_stride + org_x];
++                me_ctx->b64_src_stride = input_ptr->y_stride;
++                me_ctx->b64_width      = block_width;
++                me_ctx->b64_height     = block_height;
++                const uint32_t l0r0_zz = get_zz_sad(
++                    me_ctx->me_ds_ref_array[0][0].picture_ptr, me_ctx, org_x, org_y, block_width, block_height);
++                init_zz_sad(pcs, me_ctx, org_x, org_y, l0r0_zz);
++            }
++            for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST; ++li) {
++                for (uint8_t ri = 0; ri < nref[li]; ++ri) {
++                    if (!(pcs->temporal_layer_index > 0 || li == 0)) {
++                        continue;
++                    }
++                    if (!me_ctx->search_results[li][ri].do_ref) {
++                        continue;
++                    }
++                    const uint32_t zz       = me_ctx->zz_sad[li][ri];
++                    const bool     skip_phm = me_ctx->me_early_exit_th && zz < me_ctx->me_early_exit_th;
++                    const bool     skip_l0  = me_ctx->me_early_exit_th && zz < (me_ctx->me_early_exit_th >> 2);
++                    if ((kinds & 1) && me_ctx->prehme_ctrl.enable && !skip_phm) {
++                        const uint32_t hme_sr_factor = svt_aom_get_scaled_picture_distance(dist[li][ri]);
++                        for (uint8_t sr_i = 0; sr_i < SEARCH_REGION_COUNT; sr_i++) {
++                            const int16_t w = (int16_t)MIN(
++                                (me_ctx->prehme_ctrl.prehme_sa_cfg[sr_i].sa_min.width * hme_sr_factor),
++                                me_ctx->prehme_ctrl.prehme_sa_cfg[sr_i].sa_max.width);
++                            const int16_t h = (int16_t)MIN(
++                                (me_ctx->prehme_ctrl.prehme_sa_cfg[sr_i].sa_min.height * hme_sr_factor),
++                                me_ctx->prehme_ctrl.prehme_sa_cfg[sr_i].sa_max.height);
++                            mav1_prehme_job(&l,
++                                            me_ctx,
++                                            src16,
++                                            src,
++                                            ((int16_t)org_x) >> 2,
++                                            ((int16_t)org_y) >> 2,
++                                            block_width >> 2,
++                                            block_height >> 2,
++                                            ref16[li][ri],
++                                            w,
++                                            h,
++                                            b64_index);
++                        }
++                    }
++                    if (!(kinds & 2) || skip_l0 ||
++                        (me_ctx->reduce_hme_l0_sr_th_min && me_ctx->reduce_hme_l0_sr_th_max)) {
++                        continue;  // early exit, or the L0 area would depend on list0/ref0's own L0 result
++                    }
++                    int16_t sa_width = 0, sa_height = 0;
++                    get_hme_l0_search_area(me_ctx, li, ri, dist[li][ri], &sa_width, &sa_height);
++                    me_ctx->hme_l0_sa = base_hme_sa;
++                    for (uint8_t sr_h = 0; sr_h < me_ctx->num_hme_sa_h; sr_h++) {
++                        for (uint8_t sr_w = 0; sr_w < me_ctx->num_hme_sa_w; sr_w++) {
++                            mav1_hme_l0_job(&l,
++                                            me_ctx,
++                                            src16,
++                                            src,
++                                            ((int16_t)org_x) >> 2,
++                                            ((int16_t)org_y) >> 2,
++                                            block_width >> 2,
++                                            block_height >> 2,
++                                            sa_width,
++                                            sa_height,
++                                            ref16[li][ri],
++                                            sr_w,
++                                            sr_h,
++                                            b64_index);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    int ok = l.n ? metalav1_hme_submit(pcs->picture_number, sbs_x * sbs_y, planes, num_planes, l.jobs, l.n) : 0;
++    free(l.jobs);
++    return ok;
++}
++#endif
++
+ /*******************************************
+  * performs hierarchical ME for a 64x64 block for every ref frame
+  *******************************************/
+@@ -2967,6 +3336,39 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
      return true;
  }
  
@@ -621,11 +1010,14 @@ index d395874..337b270 100644
  EbErrorType svt_aom_motion_estimation_b64(
      PictureParentControlSet* pcs, // input parameter, Picture Control Set Ptr
      uint32_t                 b64_index, // input parameter, SB Index
-@@ -2998,6 +3034,103 @@ EbErrorType svt_aom_motion_estimation_b64(
+@@ -2998,6 +3400,106 @@ EbErrorType svt_aom_motion_estimation_b64(
      // processed b64, which can drive an out-of-bounds reference fetch in inter prediction
      // (observed as a SIGSEGV in svt_av1_convolve_2d_copy_sr_neon on edge SBs at >=1080p RTC).
      init_me_hme_data(me_ctx);
 +#ifdef METALAV1_ENABLE
++    mav1_hme_pic = (me_ctx->me_type == ME_OPEN_LOOP && metalav1_hme_exact_enabled()) ? pcs->picture_number
++                                                                                      : UINT64_MAX;
++    mav1_hme_sb  = b64_index;
 +    bool gpu_me_hit = false;
 +    if (me_ctx->me_type == ME_OPEN_LOOP) {
 +        uint64_t gpu_hme_sad[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
@@ -725,7 +1117,7 @@ index d395874..337b270 100644
      // The list0/ref0 zero-MV SAD is used by both the static-block bypass and the HME zz SAD init.
      const uint32_t l0r0_zz_sad = me_ctx->me_static_b64_th || me_ctx->me_early_exit_th || me_ctx->me_safe_limit_zz_th
          ? get_zz_sad(me_ctx->me_ds_ref_array[0][0].picture_ptr,
-@@ -3027,6 +3160,30 @@ EbErrorType svt_aom_motion_estimation_b64(
+@@ -3027,6 +3529,30 @@ EbErrorType svt_aom_motion_estimation_b64(
              me_prune_ref(me_ctx);
          }
      }
@@ -756,22 +1148,38 @@ index d395874..337b270 100644
  
      if (me_ctx->me_type != ME_MCTF) {
          {
+diff --git a/Source/Lib/Codec/motion_estimation.h b/Source/Lib/Codec/motion_estimation.h
+index 08940b1..5a04faf 100644
+--- a/Source/Lib/Codec/motion_estimation.h
++++ b/Source/Lib/Codec/motion_estimation.h
+@@ -153,6 +153,10 @@ void svt_ext_eight_sad_calculation_32x32_64x64_c(const uint32_t p_sad16x16[16][8
+ 
+ // factor to slowdown the ME search region growth to MAX
+ uint16_t svt_aom_get_scaled_picture_distance(uint16_t dist);
++#ifdef METALAV1_ENABLE
++// MetalAV1 exact GPU HME: queue one picture's pre-HME / HME level-0 searches (see motion_estimation.c).
++int metalav1_exact_hme_submit(PictureParentControlSet* pcs, MeContext* me_ctx);
++#endif
+ 
+ #ifdef __cplusplus
+ }
 diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
-index 19d6648..794f9cc 100644
+index 19d6648..8e2601a 100644
 --- a/Source/Lib/Codec/pd_process.c
 +++ b/Source/Lib/Codec/pd_process.c
-@@ -33,6 +33,10 @@
+@@ -33,6 +33,11 @@
  #include "resize.h"
  #include "svt_malloc.h"
  #include "inter_prediction.h"
 +#ifdef METALAV1_ENABLE
 +#include "metalav1/svt_me_bridge.h"
++#include "metalav1/svt_hme_bridge.h"
 +#include "motion_estimation.h"
 +#endif
  #include "aom_dsp_rtcd.h"
  
  #include "pic_operators.h"
-@@ -4257,6 +4261,127 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+@@ -4257,6 +4262,132 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
      return similar_brightness_refs;
  }
  
@@ -803,6 +1211,11 @@ index 19d6648..794f9cc 100644
 +            memset(&tmp_me_ctx, 0, sizeof(tmp_me_ctx));
 +            tmp_me_ctx.me_type = ME_OPEN_LOOP;
 +            svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
++            if (metalav1_hme_exact_enabled()) {
++                // Exact mode: SVT's own ME runs on the CPU; only its window searches come from the GPU.
++                metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
++                return;
++            }
 +
 +            MetalAv1FrameMeRequest mreq;
 +            memset(&mreq, 0, sizeof(mreq));
@@ -899,7 +1312,7 @@ index 19d6648..794f9cc 100644
  static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
      EbObjectWrapper* me_wrapper;
      EbObjectWrapper* out_results_wrapper;
-@@ -4356,6 +4481,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+@@ -4356,6 +4487,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
      // Snapshot the count, pcs can get reset at the last iteration
      const uint32_t me_segments_total_count = pcs->me_segments_total_count;
  
@@ -910,7 +1323,7 @@ index 19d6648..794f9cc 100644
      for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
          // Get Empty Results Object
          svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
-@@ -5148,6 +5277,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+@@ -5148,6 +5283,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
          }
      }
  

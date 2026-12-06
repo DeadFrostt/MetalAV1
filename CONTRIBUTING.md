@@ -24,7 +24,10 @@ Always build with Apple Clang (`/usr/bin/clang`, `/usr/bin/clang++`) and the act
   extreme pixel values, batch size 1 and large batches, and repeated runs (determinism).
 - **Normative code must be exact.** Anything a decoder reproduces (prediction, inverse transforms, reconstruction,
   loop filters) must match SVT-AV1 / dav1d bit for bit. `scripts/verify_decoder_match.sh` checks this on real data.
-- **Determinism.** Same input + options ⇒ identical bitstream on every run. No timing-dependent CPU/GPU splits.
+- **Determinism.** Same input + options ⇒ identical bitstream on every run. No timing-dependent CPU/GPU splits —
+  except for *exact* offloads, where the GPU result is bit-identical to the CPU's (e.g. exact HME lets the CPU compute
+  any search the GPU has not finished yet); those must be covered by an encode-equality test like
+  `scripts/verify_exact_me.sh`.
   Searches use explicit tie-breaks (lower cost wins; ties prefer smaller `dy`, then smaller `dx`, unless matching an
   SVT-AV1 rule exactly).
 - **Keep a CPU fallback.** Every Metal path must be switchable off at runtime (`METALAV1_GPU=0`).
@@ -48,7 +51,8 @@ Always build with Apple Clang (`/usr/bin/clang`, `/usr/bin/clang++`) and the act
 ## Pull requests
 
 - Keep PRs focused; describe what changed, how it was verified, and the measured effect.
-- Run `ctest` (and `scripts/verify_decoder_match.sh` if you touched encoder or kernel code) before opening the PR.
+- Run `ctest` (it includes `scripts/verify_decoder_match.sh` and `scripts/verify_exact_me.sh` when test clips exist)
+  before opening the PR.
 - Code style: C17/C++20 for C/C++, Objective-C++ with ARC for `.mm`, Metal Shading Language 3.1, Python 3 for scripts.
 
 ## Licensing

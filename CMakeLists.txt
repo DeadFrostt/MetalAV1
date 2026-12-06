@@ -42,6 +42,7 @@ set(METAL_SHADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/av1_recon.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/av1_intra.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/gpu_intra_part.metal"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/svt_sad_loop.metal"
 )
 
 set(METAL_AIR_DIR "${CMAKE_BINARY_DIR}/metal_air")
@@ -83,6 +84,7 @@ add_library(metalav1_core STATIC
     src/backend/command_queue.mm
     src/backend/metal_backend.mm
     src/backend/svt_me_pipeline.mm
+    src/backend/svt_exact_hme.mm
     src/backend/scheduler.cpp
     src/encoder/cpu_kernels.cpp
     src/encoder/svt_capture.cpp
@@ -134,7 +136,13 @@ if(METALAV1_BUILD_ENCODER)
     foreach(_patch ${_SVT_PATCHES})
         execute_process(COMMAND git apply --reverse --check "${_patch}"
                         WORKING_DIRECTORY "${_SVT_DIR}" RESULT_VARIABLE _already OUTPUT_QUIET ERROR_QUIET)
-        if(NOT _already EQUAL 0)
+        execute_process(COMMAND git diff --quiet
+                        WORKING_DIRECTORY "${_SVT_DIR}" RESULT_VARIABLE _svt_dirty OUTPUT_QUIET ERROR_QUIET)
+        if(NOT _already EQUAL 0 AND NOT _svt_dirty EQUAL 0)
+            # A developer tree with SVT edits that are not in the patch yet: build what is there.
+            message(WARNING "third_party/SVT-AV1 has local edits that differ from ${_patch}; building the working "
+                            "tree as is. Run scripts/sync_svt_patch.sh before committing.")
+        elseif(NOT _already EQUAL 0)
             execute_process(COMMAND git apply "${_patch}" WORKING_DIRECTORY "${_SVT_DIR}" RESULT_VARIABLE _applied)
             if(NOT _applied EQUAL 0)
                 message(FATAL_ERROR "Failed to apply ${_patch} to third_party/SVT-AV1 (is the submodule at v4.3.1?)")
@@ -204,6 +212,14 @@ if(METALAV1_ENABLE_TESTS)
         target_link_libraries(metalav1_intra_tests PRIVATE metalav1_core metalav1_svt_ref)
         target_compile_options(metalav1_intra_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
         add_test(NAME metalav1_intra_bitexact COMMAND metalav1_intra_tests)
+        add_executable(metalav1_sad_loop_tests tests/test_sad_loop.cpp)
+        target_link_libraries(metalav1_sad_loop_tests PRIVATE metalav1_core metalav1_svt_ref)
+        target_compile_options(metalav1_sad_loop_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
+        add_test(NAME metalav1_hme_exact COMMAND metalav1_sad_loop_tests)
+        set_tests_properties(metalav1_hme_exact PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME metalav1_exact_me_encode
+                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_exact_me.sh" "$<TARGET_FILE_DIR:metalav1_sad_loop_tests>/metalav1_enc")
+        set_tests_properties(metalav1_exact_me_encode PROPERTIES SKIP_RETURN_CODE 77)
         # Real-data decoder match (needs build/test_clips/real_*.y4m and dav1d on PATH).
         add_test(NAME metalav1_decoder_match
                  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_decoder_match.sh"

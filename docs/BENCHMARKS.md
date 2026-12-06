@@ -509,3 +509,21 @@ Verify mode runs CPU ME after the GPU result on every SB, keeps the CPU result, 
 The GPU ME is a different search, not a port of SVT's, which explains its +1.5–2% BD-rate cost. Making it bit-exact
 removes that cost; with ME at ~26% of P4 CPU, an exact offload has a ~1.37x equal-quality ceiling at P4.
 
+### 7.3 Exact GPU HME (pre-HME + HME L0): bit-identical encodes, P4 1.04–1.11x
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1, Apple clang 21.0.0, `build/metalav1` Release (no PGO), buffered
+input on both arms. `scripts/ab_encoders.py`, interleaved runs, CRF 30 (P4: full clips, 3 runs; others 200 frames,
+2 runs). Both arms are the same binary: `METALAV1_GPU=0` vs exact GPU HME (`METALAV1_ME_EXACT=1` for P6+).
+
+| Clip | Preset | CPU-only fps | Exact GPU HME fps | Speedup | Bitstream |
+|---|---|---:|---:|---:|---|
+| pedestrian (375 f) | P4 | 52.6 | 54.7 | **1.04x** | identical (md5 447b5bfc) |
+| park_joy (250 f) | P4 | 38.5 | 42.7 | **1.11x** | identical (md5 9a01c024) |
+| park_joy | P2 | 8.7 | 9.1 | 1.05x | identical |
+| park_joy | P6 | 70.6 | 69.9 | 0.99x | identical |
+| park_joy | P8 | 98.6 | 97.7 | 0.99x | identical |
+| park_joy | P10 | 190.6 | 172.7 | 0.91x | identical |
+
+Equal-quality speedup = fps speedup (BD-rate change is exactly 0). Default: on at P≤5. Per-frame GPU work at P4
+(pedestrian): 0.83 G absolute differences in ~10k window searches, 4.1 ms GPU time sustained (~200 G/s); the user CPU
+time of a P4 encode drops ~5.5%. Run-to-run noise on this machine is ±5%, hence interleaved medians.
