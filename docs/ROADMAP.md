@@ -1,0 +1,159 @@
+# MetalAV1 Development Roadmap
+
+This document tracks completed milestones, active work, known bottlenecks, experimental findings, and rejected approaches.
+
+---
+
+## Phase 0 — Research and Baseline Profiling [COMPLETED]
+
+- [x] Clone and build upstream SVT-AV1 `v4.3.1` on Apple M4 (`Apple Clang 21.0.0`, full `NEON + DotProd + I8MM + CRC32`).
+- [x] Audit upstream ARM64 SIMD coverage (`ASM_NEON`, `ASM_NEON_DOTPROD`, `ASM_NEON_I8MM`) and Apple M4 hardware capabilities.
+- [x] Establish reproducible SVT-AV1 CPU baselines across 1080p (8-bit & 10-bit), 4K (8-bit), and high-motion content across Presets 2, 4, 6, 8, 10.
+- [x] Profile SVT-AV1 with macOS `sample` (1 ms) and derive per-stage and per-function CPU breakdown.
+- [x] Document research, Amdahl's law analysis, and heterogeneous architecture in `docs/ARCHITECTURE.md` (research notes kept separately).
+
+### Key Phase 0 Findings
+- SVT-AV1 `v4.3.1` already achieves `90–106 fps` (1080p P6) and `25.8 fps` (4K P6) on Apple M4 using `neon_i8mm` + `neon_dotprod`.
+- `mode_decision_kernel` accounts for **62–69%** of active CPU time; open-loop `motion_estimation_kernel` accounts for **15.0–15.7%**; `tpl_disp` + `rest` + `cdef` add another **14.5–20.8%**.
+- Reaching **2–3x** end-to-end speedup requires offloading the combined open-loop/frame-parallel stages (~30–36% CPU) **plus** GPU-accelerated priors/pruning and batched primitives that reduce `mode_decision_kernel` CPU load.
+
+---
+
+## Phase 1 — Metal Compute Proof of Concept [COMPLETED]
+
+- [x] Establish repository layout, CMake build system (`.metal` -> `.air` -> `.metallib`, Objective-C++ runtime, C++/NEON baselines, tests, benchmarks), `AGENTS.md`, and `LICENSE`.
+- [x] Implement Metal compute runtime (`metal_backend.mm`, `memory_manager.mm`, `command_queue.mm`, `scheduler.cpp`).
+- [x] Implement native Metal shaders with exact dynamic threadgroup SRAM, 4-way horizontal sliding-window register reuse, and bit-exact IEEE-754 FP16 (`half4`) dual-issue ALU:
+  - `src/metal/sad.metal` (batched SAD & SSD for 8-bit & 10-bit, block sizes 8x8, 16x16, 32x32, 64x64)
+  - `src/metal/motion_estimation.metal` (batched full-pel block matching for 8-bit & 10-bit, plus SVT-AV1 64x64->8x8 85-partition full-pel ME using zero-barrier `simd_shuffle_xor`)
+  - `src/metal/hierarchical_search.metal` (2-level GPU downsample + coarse-to-fine HME in a single command buffer)
+- [x] Implement optimized ARM NEON + DotProd CPU comparison baselines (1-thread and 10-core persistent thread pool) plus direct link to upstream SVT-AV1 `svt_sad_loop_kernel_neon_dotprod`.
+- [x] Implement automated correctness test suite (`tests/test_kernels.cpp`, 8/8 passing via CTest) verifying bit-exact equivalence across block sizes, 8-bit/10-bit, unaligned strides, frame edges, 64-bit SSD overflow, and deterministic tie-breaking.
+- [x] Run reproducible CPU vs. Metal benchmarks on Apple M4 (`--iters 15`) and document verified results in `docs/BENCHMARKS.md`.
+
+### Phase 1 Verified Results on Apple M4 (vs. 10-Core ARM NEON+DotProd, Wall-Clock)
+- **SVT-SB64 85-Partition Open-Loop ME:** **3.25x** (1080p, 4.24 ms) and **3.66x** (4K, 16.95 ms) faster than 10-core NEON MT (**16–21x** vs 1T NEON).
+- **10-bit Motion Estimation (16x16 R=16):** **2.60x–2.61x** faster than 10-core NEON MT (**13–14x** vs 1T NEON).
+- **8-bit Motion Estimation (16x16/32x32 R=16):** **1.31x–1.43x** faster than 10-core upstream SVT-AV1 on GPU alone (up to **687 GPix/s**), and **2.35x–2.37x** in concurrent Hybrid CPU+GPU mode (**1,038 GPix/s** at 1080p!).
+- **Phase 1 Exit Criteria Status:** **MET** (zero correctness mismatches; > 2.0x–3.66x wall-clock speedup on target motion estimation workloads including GPU overhead).
+
+---
+
+## Phase 2 — Motion Estimation Integration into SVT-AV1 [COMPLETED]
+
+- [x] Add minimal, `#ifdef METALAV1_ENABLE`-guarded C-ABI hooks in `third_party/SVT-AV1/Source/Lib/Codec/{pd_process.c, me_process.c, motion_estimation.c}` and `Source/Lib/Globals/enc_handle.c` (runtime toggleable via `METALAV1_GPU=0|1`, clean CPU fallback).
+- [x] Build dedicated SVT-AV1 open-loop Metal kernels (`src/metal/svt_open_loop_me.metal`): HME L0 (16x16, 1/16 res), HME L1 (32x32, 1/4 res), GPU-side HME reference pruning, `(0,0)` center selection, `SUB_SAD_SEARCH`, and direct Z-order 85-partition 64x64 ME output for single-`memcpy` CPU consumption.
+- [x] Build integrated encoder binary `build/metalav1/bin/metalav1_enc` via CMake (`METALAV1_BUILD_ENCODER=ON`).
+- [x] Validate AV1 bitstream compliance via independent `ffmpeg -c:v libdav1d` decoding (**7/7 PASS, 0 errors**) and measure 4-point BD-rate (`+0.517%` on 1080p Motion P4; `-0.58%` bitrate / `+0.034 dB` PSNR at P3).
+- [x] Measure end-to-end FPS, CPU user time, GPU kernel time, RSS, PSNR, SSIM across 1080p/4K/8-bit/10-bit and profile remaining CPU hotspots (`sample` verified `-75.9%` CPU ME reduction: `15.7% -> 4.2%`).
+
+---
+
+## Phase 3 — Asynchronous Hybrid Pipeline [COMPLETED — BASELINE]
+
+- [x] Build multi-frame-in-flight asynchronous GPU submission ring (`kMaxInFlightFrames = 24`) triggered non-blockingly from `pd_process.c` before `TASK_PAME` dispatch.
+- [x] Implement LRU unified-memory plane cache (`kMaxCachedPlanes = 96`, `70–86%` cache hit rate, `~0.2 ms` upload at 1080p) and `MTLDispatchTypeConcurrent` multi-reference encoding (all active refs in parallel with only 2 GPU buffer barriers per frame).
+- [x] Implement graceful CPU fallback under backpressure and runtime `METALAV1_MD_BOOST` thread tuning (empirically tested `0` vs `2` vs `4` on Apple M4; `0` optimal on 10-core M4 due to L2 cache locality).
+- [ ] **Phase 3B Follow-up (before/alongside Phase 4):** Add GPU `pre-HME` + `me_8x8_cost_var` adaptive per-SB window shrinking to bring 4K P4 GPU kernel time down from `36.88 ms -> ~6 ms` and close the `+3.5–6%` bitrate gap on high-speed synthetic patterns.
+
+---
+
+## Phase 4 — Additional GPU Acceleration & Frontier Breakthroughs [PLANNED]
+
+Updated after an internal design review — targeting **2.0x–2.5x+ at matched BD-rate** by moving the **Speed-vs-BD-Rate Pareto frontier**, not naive 1:1 kernel ports:
+
+1. **Phase 4.0 — Real-World Measurement & Critical-Path Tracing [COMPLETED]:**
+   - Downloaded real 375-frame Xiph 1080p natural clip (`pedestrian_area_1080p25.y4m`) and measured warm 3-run median upstream P2/P4/P6 baselines + 4-CRF RD curve (`+1.153%` BD-rate on P4).
+2. **Phase 4.1 — Apple Silicon P/E Core Utilization & Chunked VOD [COMPLETED]:**
+   - Implemented per-stage macOS QoS scheduling (`QOS_CLASS_USER_INITIATED` on P-cores for `svt-md`/`cdef`/`rest`/`dlf`; `QOS_CLASS_UTILITY` on E-cores for `svt-me`/`tpl`/`picana`/`ec`) in `svt_threads.c` (`METALAV1_QOS=0|1`).
+   - Built zero-skip Y4M byte-offset chunked multi-instance VOD runner (`tools/metalav1_vod.py`) with lossless concat & `libdav1d` verification.
+   - **Verified on real Xiph 1080p P4:** **+10.3% single-instance (`59.1 -> 65.2 fps`)**, **-16.0% CPU saved**, **+10.6% VOD (`65.4 fps`)**, `+0.012 dB` PSNR, 0 `dav1d` errors.
+3. **Phase 4.2 — `VTMotionEstimationSession` (macOS 26+ Public API) Probe & Experimental Integration [COMPLETED]:**
+   - Built standalone probe (`tools/probe_vt_me.mm`): measured `749 fps` (1080p) / `190 fps` (4K) hardware 16×16 MV estimation with `L008` pure-luma input & `(+85,-40)` multipass recovery at `~0.13 ms` CPU.
+   - Wired async `VTMotionEstimationSession` -> narrow Metal SB64 refinement path (`METALAV1_VT_ME=1`) in `svt_me_pipeline.mm`.
+   - **Key empirical finding:** Concurrent VT ME + Metal compute caused 4.4x GPU pipeline contention on base M4 (`7.0 ms -> 31.1 ms`), proving VT ME shares M4's GPU pipeline rather than running solely on isolated ANE. Kept opt-in (`METALAV1_VT_ME=1`); native Metal HME+ME remains default.
+4. **Phase 4.3 — GPU TPL & Temporal Filtering (Quality-Buying Offload):**
+   - Spend spare GPU capacity on richer open-loop TPL and stronger MCTF temporal filtering to buy BD-rate so faster presets match slower-preset quality.
+5. **Phase 4.4 — RDOQ Reduction + SME2 Wiener `compute_stats`:**
+   - Pre-transform zero-block SATD skip & RDOQ candidate filtering (attacks `#1` leaf `svt_aom_quantize_inv_quantize` / `svt_av1_optimize_b`).
+   - Apple M4 SME2 `SMOPA` int16→int32/64 outer-product kernel strictly for Wiener `compute_stats` (`H += x · xᵀ` 49×49 Gram matrix — bit-exact, 1 thread per cluster).
+6. **Phase 4.5 — Fused GPU Lookahead Brain V1 + V2 (`gpu_lookahead_brain.metal`) + 4K Adaptive ME + ThinLTO+PGO [COMPLETED]:**
+   - **V1 + V2 Kernel:** Runs fused inside the existing ME command buffer (~0.25 ms/frame) extracting split gains, MV coherence, variance, Sobel anisotropy, and 4×4 Walsh-Hadamard Inter/Intra/Half-Pel SATD + ref-dominance margin. Default calibrated mask `0x27` (`0x37` for max speed).
+   - **4K Adaptive `max-8×8-SAD` GPU ME:** Cut 4K P4 GPU kernel time -34% (`36.88 → 24.29 ms`), lifted 4K P4 `0.80x → 0.99x`, and cut 4K P6 synthetic bitrate delta `+6.04% → +0.95%`.
+   - **Apple Clang ThinLTO + PGO (`scripts/build_pgo.sh`):** Trained across P2/P4/P6 on both CPU & GPU paths.
+   - **Verified on Apple M4 (3-run medians, 0 `dav1d` errors):** **`1.18x–1.24x` vs LTO CPU** (`1.10x–1.16x` vs PGO CPU, **`-22%` to `-23.6%` CPU saved**) on held-out `park_joy` P4, and **`1.09x–1.12x`** (**`-17.7%` CPU saved**) on thermal-controlled interleaved `pedestrian` P4.
+7. **Phase 4.6 — Latency-Gated GPU Loop Restoration / CDEF:**
+   - Offload only if `os_signpost` confirms reference-chain critical-path latency win over CPU NEON.
+
+---
+
+## Phase 7 — Best Speed at Equal Quality [ACTIVE, adopted 2026-12-05]
+
+Goal: on base M4, beat SVT-AV1's speed/BD-rate frontier — target P4-level BD-rate at ~1.5x SVT P4 speed — measured as
+"equal-quality speedup": MetalAV1 fps divided by SVT fps interpolated (log-fps vs BD-rate, presets P2–P8) at the same
+BD-rate. Rationale: Phase 6 measurements show GPU offload into SVT caps at ~1.1–1.3x at fast presets and a full
+GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at slow/medium presets.
+
+- [x] 7.1 Equal-quality speedup metric in `scripts/frontier.py` + baseline map (BENCHMARKS §7.1): MetalAV1 is ~1.0x (0.84–1.04x) at equal quality today.
+- [x] 7.2a ME divergence measured (`METALAV1_ME_VERIFY`, BENCHMARKS §7.2): GPU MVs differ from SVT on 23–50% of partitions; HME centres on 43–54% of refs.
+- [ ] 7.2b **Bit-exact GPU port of SVT's open-loop ME** at P3–P6 (HME L0 search regions + L1/L2 refinement + centre selection, integer search window/early exits/pruning exactly as `motion_estimation.c`), driven to 0% mismatch with the verify mode. Target: same fps as today with 0 BD cost → ~1.1–1.17x at equal quality, ceiling ~1.37x at P4 with better CPU/GPU overlap.
+- [ ] 7.3 Exact (quality-neutral) GPU offload of TPL / loop-restoration stats / CDEF search (~8–10% of P4 CPU) → toward ~1.5x.
+
+## Phase 6 — "Fastest AV1 on Apple Silicon": Frontier Measurement + GPU-Resident Fast Lane [PAUSED 2026-12-05]
+
+Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tier) and **1.5–2x over P4 at matched BD-rate** (quality tier). 50x over P4 at equal quality is physically out of reach on M4 (~0.44 ms/frame incl. entropy coding) and will not be claimed.
+
+- [x] **6.0 Measurement:** `ffmpeg` + `dav1d` installed; `scripts/frontier.py` (wall-clock fps, PSNR/SSIM/XPSNR, 4-CRF BD-rate, Pareto flag, dav1d + frame-count gate) and `scripts/run_frontier_sweep.sh`. Results in `docs/BENCHMARKS.md` §6.1–6.2.
+- [x] **6.1 Chunked VOD:** `tools/metalav1_vod.py --align N` (GOP-aligned chunks). 1.82x at P10 on `pedestrian` (357 fps), neutral on `park_joy`.
+- [x] **6.2 GPU recon core (milestone 1 of the GPU-resident fast lane):** `src/metal/av1_recon.metal` — batched normative inverse transform + recon, all 19 TxSizes × legal TxTypes, 8/10-bit, one command buffer for mixed sizes. 1-D butterflies generated mechanically from upstream (`tools/gen_metal_inv_txfm.py` -> `src/metal/av1_inv_txfm_1d.h`). `tests/test_recon.cpp`: **610/610 bit-exact** vs SVT normative C (incl. out-of-range fuzz) and vs shipped NEON / dav1d (conformant ranges).
+- [~] **6.3 Recon kernel performance:** done — 32-bit butterflies on GPU (exact for bd <= 10, proof in `av1_inv_txfm_1d.h`; 12-bit rejected by the API), per-TxSize pipelines via Metal function constants (lazy, cached), padded threadgroup rows (no bank conflicts), coalesced coefficient staging. Back-to-back GPU time per 1080p luma plane, realistic mix: **0.32 ms (8-bit) / 0.34 ms (10-bit)**, down from 0.63 ms; the mixed 8-bit run beats single-threaded NEON 2.9x and mixed 10-bit beats 10-thread NEON 1.3x on wall time. Measured floor: ~0.02 ms GPU and ~0.22 ms CPU-side sync per submission. Remaining: 64-point sizes (~4 Gpix/s, register-bound with one thread per 64-pt row), and a `MTLBinaryArchive` so the ~20 s first-use pipeline specialization is paid once per install, not per process.
+- [~] **6.4 GPU intra predictors:** part 1 done — `src/metal/av1_intra.metal`: DC / DC_TOP / DC_LEFT / DC_128, V, H, SMOOTH, SMOOTH_V, SMOOTH_H, PAETH, all 19 sizes, 8/10-bit; `tests/test_intra.cpp` **190/190 bit-exact vs SVT C and SVT NEON**, including a Paeth tie regime. Mutation-tested: deliberately broken Paeth tie order, Smooth rounding and DC rounding are each caught (63–151 failures). Note: Paeth's L-vs-T tie order is provably unobservable (when |L−TL| == |T−TL| with L ≠ T, TL is strictly closer). Remaining: directional modes (D45..D203 + angle delta) with intra edge filter / upsampling, CfL, filter-intra, palette, and edge construction from reconstructed neighbours (availability + extension rules).
+- [x] **6.4b Directional intra + edge prep:** `av1_intra_dr_{u8,u16}` (zones 1/2/3, 90/180, upsampled edges) and `av1_intra_edge_prep` (corner filter, 3 edge-filter strengths, 2x upsample, upstream op order). `tests/test_intra.cpp` now **236/236**: all 19 sizes × 56 angles × legal upsampling, 8/10-bit, vs SVT C and NEON; 3,200 random edge-op sets. Found: SVT's 8-bit NEON upsample writes a full vector past the defined output [-2, 2·sz−2] for sz = 4 and 12 (scratch only, never read); the C comparison stays strict. Also fixed a latent shim bug: SVT's C references call RTCD helpers (`svt_memcpy`), so RTCD is now initialised before any reference call.
+- [x] **6.0b Input-path fix:** SvtAv1EncApp's macOS mmap reader serialized fast presets (main thread 100% in page faults). Buffered input is byte-identical and gives 1.1–2.6x at P8–P12; now the default in MetalAV1's build. All comparisons use it on both arms (BENCHMARKS §6.5–6.6).
+- [~] **6.3b GPU ME off the critical path at fast presets (Stage 2):** done — mini-GOP pre-submission (deterministic; fixed a P4 non-determinism from timing-dependent fallbacks), in-flight 24 → 64, brain default off at P10+. Result: fast presets went from 4–5% slower to 0.96–1.01x of CPU at P8–P12 (1.17x at park_joy P4), using 1.2–1.5 fewer CPU cores — the pipeline is now latency-starved, and mode decision is the CPU limit. Remaining: GPU ME kernels at ~1.7 ms/frame for ±4×2 / HME windows are ~3x over their arithmetic cost (latency-bound small threadgroups); needs a restructure (multiple SBs per threadgroup, fused HME levels) — required GPU headroom for Stage 3.
+- [x] **6.5b GPU ME throughput check:** `benchmarks/bench_svt_me.cpp` shows the production GPU ME already sustains ~0.87 ms/frame (~1,150 fps) at P12 shapes; the encoder-reported 1.66 ms is inflated by overlapping command buffers and GPU clock ramp-down between bursts. Kernel restructure deferred (not the bottleneck). See BENCHMARKS §6.9.
+- [x] **6.5 Decoder-match on real data:** guarded capture hooks in SVT (`enc_intra_prediction.c` build_intra_predictors, `full_loop.c` inv-transform recon wrapper; active only with `METALAV1_CAPTURE_DIR`, bitstream md5 unchanged with capture on) record real (input, output) pairs; `tools/replay_capture.cpp` replays them on the Metal kernels. **862k+ real operations across P4/P8 encodes of two clips, 0 mismatches** — all 13 intra modes (incl. edge filter / upsample combos SVT executed) and all 19 transform sizes. SVT's reconstructed frames (`-o`) are byte-identical to `dav1d`'s decode of the same streams (CPU and GPU-ME encodes), closing the chain GPU == SVT == conformant decoder. `scripts/verify_decoder_match.sh` (~6 s) runs it as CTest `metalav1_decoder_match`. Scope: pre-loop-filter operations, 8-bit; loop filters (deblock/CDEF/LR) and 10-bit capture are not covered yet.
+- [x] **6.5a Upper-bound test for GPU mode decision:** `METALAV1_MD_ORACLE` (diagnostic). A free, cheapest-possible partition/tool decision only buys 1.10x (pedestrian) / 1.32x (park_joy) at P12; the remaining MD cost is block prediction + transform + quantization + reconstruction. "GPU decides, CPU encodes" is therefore capped well below 900 fps; Stage 3 is re-scoped to a GPU-resident encode pass (6.6). See BENCHMARKS §6.8.
+- [~] **6.6a GPU intra partition injection (Stage 3a):** plumbing done and dav1d-verified (GPU kernel `gpu_intra_part.metal`, PD0-tree override in `enc_dec_process.c`, submit in `pd_process.c`, `METALAV1_GPU_INTRA_PART`). First decision model loses 5–8% BD-rate vs SVT PD0 at best lambda (BENCHMARKS §6.10). Next: directional modes in the GPU search, a residual-dependent rate proxy, closed-loop neighbours, then skip PD0 to bank the speed.
+- [ ] **6.6 GPU intra-frame encoder** (SATD mode/partition decision + fwd txfm/quant + recon, tile × wavefront parallel), SVT entropy coder writes the bitstream; then single-ref inter, then compound + CDEF/LR search.
+
+## Phase 5 — Production Encoder & Ecosystem Integration [PLANNED]
+
+- [ ] Production CLI (`metalav1`) with `--backend={auto,cpu,metal,hybrid}`, hardware telemetry, and preset tuning.
+- [ ] Support across Apple Silicon family (M1/M2/M3/M4 Base, Pro, Max, Ultra).
+- [ ] Optional VideoToolbox hardware-accelerated source decoding (`CVPixelBuffer` / `IOSurface` -> Metal zero-copy).
+- [ ] FFmpeg `libmetalav1` wrapper & HandBrake integration exploration.
+
+---
+
+## Known Bottlenecks & Constraints
+
+0. **Single-process SVT-AV1 fast-preset ceiling (~190–200 fps 1080p on M4):** at P10/P12 only 4.4–7.3 of 10 cores are busy (content dependent); GOP-aligned multi-instance chunking recovers up to 1.82x on long low-motion clips.
+1. **Metal Command Buffer Latency (~40–150 µs):** Rules out per-block or per-SB synchronous GPU calls; requires frame-level or multi-frame batching.
+2. **Strong ARM NEON + DotProd Baseline:** Apple M4's 4 P-cores + 6 E-cores with `udot` achieve very high single-frame SAD throughput; GPU advantage scales strongly with search area size (`R >= 8`), multi-reference batching, 4K resolution, and 10-bit pixel depth (where NEON lacks `udot`).
+3. **Mode Decision Dominance (62–69%):** Pure open-loop ME offload alone cannot hit 2–3x end-to-end speedup; Phase 3–4 multi-stage offload + MD guidance is essential.
+4. **Toolchain Pitfall on macOS:** If Nix/Homebrew GCC appears ahead of `/usr/bin/clang` on `PATH`, CMake picks GCC, which cannot compile Objective-C++ Metal frameworks (`-fobjc-arc`, `<Metal/Metal.h>`). Always configure MetalAV1 with `/usr/bin/clang` and `/usr/bin/clang++`.
+
+---
+
+## Rejected Approaches
+
+*(Recorded here whenever a benchmarked hypothesis fails to deliver net speedup or hurts quality.)*
+- **Static 20 KiB threadgroup memory + scalar `uchar` `absdiff` in Metal ME (v1):** Limited Apple M4 occupancy and scalarized 8-bit ops (~185 GPix/s, 0.39x–0.51x of 10-core NEON MT). Replaced by dynamic exact-sized `half` SRAM + 4-way horizontal sliding-window FP16 exact-integer ALU (**3.6x faster**, up to 687 GPix/s).
+- **Offloading isolated single-pass SAD/SSD batches to Metal:** Bandwidth-bound at 0.5 ops/byte; Apple M4 10-core CPU L2/SLC cache outperforms GPU by 1.7x–3.1x (0.32x–0.59x on GPU). Retain single-pass SAD/SSD on CPU NEON; offload only high-reuse kernels (ME, 85-partition SB64 ME, HME, TPL, restoration).
+- **Adding extra `enc_dec` (`ModeDecision`) worker threads on 10-core M4 (`METALAV1_MD_BOOST=2/4`):** Measured slower than `0` across P2/P4/4K P6 because SVT-AV1's existing pools already oversubscribe 10 cores and extra threads degrade L2 cache locality. Defaulted to `0` (still overrideable via env var for M4 Pro/Max).
+- **Skipping HME L1 at Preset 6+ / aggressive `best_init_sad < 6144` half-window shrink:** Increased bitrate by `+5–6%` on partially-static moving patterns (`testsrc2`). Reverted to full HME L0 + L1 + conservative static exit (`< 512`).
+- **Apple M4 SME2 for Mode Decision 2D Transforms / Quantization / Warp:** Rejected after microarchitectural review. M4 has ONE shared SME unit per cluster (only ~4.7x FP32 / ~2x int16 across 4 P-cores, not 19x), `SMSTART/SMSTOP` requires ≥64 FMOPAs to amortize, matmul DCT is O(N²) vs butterfly O(N log N), and AV1 inverse transforms are normative. SME2 is retained *only* for Wiener `compute_stats` (`H += x · xᵀ` Gram matrix).
+- **VideoToolbox HEVC Encoder for MV/CU Reuse & Texture-Sampler Subpel Interpolation:** Rejected. HEVC-to-AV1 partition reuse causes 4.9–16.8% BD-rate loss and is superseded by macOS 26+ `VTMotionEstimationSession`; GPU texture samplers only do low-precision bilinear filtering, incompatible with AV1 8-tap 1/16-pel filters.
+- **Metal 4 MPP `matmul2d` on M4:** M4 has no dedicated GPU matrix silicon (MPP runs on normal shader cores; GPU Neural Accelerators are M5-only). Reserved for M5+ neural priors.
+- **Default-ON Concurrent `VTMotionEstimationSession` + Metal ME on Base M4:** Standalone VT ME runs at 749 fps (`1.33 ms`) at 1080p, but running it concurrently with Metal compute shaders inflated Metal kernel time 4.4x (`7.01 ms -> 31.07 ms`) due to shared GPU pipeline contention, making it slower (`59.8` vs `62.8 fps`) and higher bitrate than native Metal HME+ME. Retained as opt-in (`METALAV1_VT_ME=1`) for CPU-only/standalone pre-analysis or M4 Pro/Max testing.
+- **Dense 49×49 Apple M4 SME2 (`SMOPA`) Wiener `compute_stats` (`tools/bench_sme2_wiener.c`):** Verified 100% bit-exact on M4 (`SME_I16I32=1`, `SVL=64 B`), but measured **0.17x** (`1.265 ms` vs SVT-AV1 NEON's `0.213 ms/RU`) because upstream `compute_stats_win7_neon` already exploits 2D Toeplitz shift-invariance (~25x less arithmetic) while SME2 outer-product requires dense patch packing.
+- **Blind `--enable-tf 2` Quality-Buying on Sharp Natural Video:** Oracle test on real 375f Xiph 1080p P6 worsened PSNR BD-rate from `+13.52%` to `+15.99%` (`+2.47%` regression). Open-loop TF must stay content-adaptive, not globally cranked.
+- **Chunked multi-instance VOD on short / high-motion clips (`park_joy` 250f):** P12 2×lp5 gave +1% fps (192 -> 194) for +0.6% BD-rate; P4/P10 chunking was *slower* than one process because SVT already keeps ~7.5–8.5 cores busy and each chunk adds a keyframe + pipeline fill. Retained only for long content where fast presets leave cores idle (`pedestrian`: 1.82x at P10). An earlier single-run 1.54x smoke result was noise and is withdrawn.
+- **MetalAV1 GPU ME at P8:** 101.5 vs 104.9 fps and +0.6% BD-rate vs stock P8 on `park_joy` (parity on `pedestrian`). CPU ME is already cheap at P8; GPU ME stays default only at slow presets.
+- **Standalone GPU inverse transform + recon offload:** bit-exact but 0.12x–0.85x of 10-thread SVT NEON wall time per 1080p plane (kernel alone 0.46–1.34 ms vs 0.23–1.07 ms on 10 cores), dominated by 64-bit butterfly math, register spills at 64-point sizes, and sync overhead. Keep CPU NEON for recon inside SVT; GPU recon is only useful inside a GPU-resident pipeline (Phase 6.6). *Update after 6.3:* back-to-back wall time is now 0.29x–1.34x of 10-thread NEON (8-bit mixed 0.84x); still not a standalone win, because the ~0.22 ms per-submission sync is the same size as the work.
+- **Chunked multi-instance VOD once input IO is fixed:** with buffered input a single process already keeps ~7.8/10 cores busy; 2×lp5 chunking is 11–17% *slower* than one process at P10/P12 (pedestrian ×3: 351 vs 397 fps at P10). The earlier 1.82x VOD win was an artifact of the mmap main-thread stall.
+- **PGO retrained on P2–P12 (Stage 1):** −2% to +1% vs the P2–P6 profile, byte-identical output; no gain. `scripts/build_pgo.sh` now trains P2–P12 anyway and always rebuilds the PGO-use stage clean (stale objects with a different profile made ThinLTO fail with conflicting `ProfileSummary`).
+- **`--lp 5/6` and per-stage QoS at fast presets (Stage 1):** all within ±5–10% noise, no consistent direction across clips; SVT's default lp 4 kept.
+- **SB64 ME without a staged reference tile (to raise occupancy):** ~2x slower (P10 GPU ME 1.67 → 3.04 ms/frame; P4 7.7 → 14.3 ms) — vectorized threadgroup reads beat the extra occupancy. Reverted.
+

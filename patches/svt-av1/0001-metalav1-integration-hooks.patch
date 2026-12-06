@@ -1,0 +1,1010 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2262e91..e741f96 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -711,6 +711,11 @@ if(UNIX AND NOT APPLE)
+     list(APPEND PC_LIBS_PRIVATE ${CMAKE_THREAD_LIBS_INIT} -lm)
+ endif()
+ 
++if(METALAV1_ENABLE)
++    add_definitions(-DMETALAV1_ENABLE=1)
++    include_directories("${METALAV1_INCLUDE_DIR}")
++endif()
++
+ # Add Subdirectories
+ add_subdirectory(Source/Lib)
+ if(BUILD_APPS)
+diff --git a/Source/App/app_config.c b/Source/App/app_config.c
+index dd98b6a..6b19d17 100644
+--- a/Source/App/app_config.c
++++ b/Source/App/app_config.c
+@@ -1296,7 +1296,14 @@ EbConfig* svt_config_ctor() {
+     app_cfg->injector_frame_rate = 60;
+     app_cfg->roi_map_file        = NULL;
+     app_cfg->fgs_table_path      = NULL;
++#if defined(METALAV1_ENABLE) && defined(__APPLE__)
++    // MetalAV1: on macOS the per-frame mmap/munmap + first-touch page faults run on the main
++    // thread and cap fast presets at ~180 fps 1080p (measured on M4; output is byte-identical
++    // with buffered reads). Default to buffered input; `--allow-mmap-file 1` restores mmap.
++    app_cfg->mmap.allow = false;
++#else
+     app_cfg->mmap.allow          = true;
++#endif
+ 
+     return app_cfg;
+ }
+diff --git a/Source/Lib/CMakeLists.txt b/Source/Lib/CMakeLists.txt
+index 4d0b098..1ca5ed0 100644
+--- a/Source/Lib/CMakeLists.txt
++++ b/Source/Lib/CMakeLists.txt
+@@ -133,6 +133,9 @@ set_target_properties(SvtAv1Enc PROPERTIES EXPORT_NAME ${SVT_AV1_TARGET})
+ 
+ target_link_libraries(SvtAv1Enc PUBLIC  "$<BUILD_INTERFACE:${PLATFORM_LIBS}>"
+                                 PRIVATE "$<INSTALL_INTERFACE:${PLATFORM_LIBS}>")
++if(METALAV1_ENABLE)
++    target_link_libraries(SvtAv1Enc PUBLIC "$<BUILD_INTERFACE:metalav1_core>")
++endif()
+ 
+ file(GLOB API_HEADERS ${PROJECT_SOURCE_DIR}/Source/API/*.h)
+ set_target_properties(SvtAv1Enc PROPERTIES PUBLIC_HEADER "${API_HEADERS}")
+diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
+index f367dff..99a8023 100644
+--- a/Source/Lib/Codec/enc_dec_process.c
++++ b/Source/Lib/Codec/enc_dec_process.c
+@@ -32,6 +32,10 @@
+ 
+ #include "pack_unpack_c.h"
+ #include "deblocking_filter.h"
++#include "inv_transforms.h"
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++#endif
+ 
+ static void copy_mv_rate(PictureControlSet* pcs, MdRateEstimationContext* dst_rate) {
+     FrameHeader*                   frm_hdr  = &pcs->ppcs->frm_hdr;
+@@ -1964,6 +1968,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
+     }
+ }
+ 
++#ifdef METALAV1_ENABLE
++// Stage 3a: apply the GPU open-loop intra partition decision to an intra-frame 64x64 SB by writing it
++// into PD0's partition tree (square splits only, 64 -> 8). Cost model: J = SATD + lambda * bits with
++// lambda proportional to the DC quantizer step (METALAV1_GPU_PART_LAMBDA scales it, default 1.0).
++// Returns true if applied; SBs crossing the frame boundary keep SVT's own PD0 decision.
++static double metalav1_part_cost(const uint32_t satd[85], int b, int level, double lam, int min_sq, int max_sq,
++                                 uint8_t split_out[85]) {
++    static const double kLeafBits = 8.0, kSplitBits = 1.0;
++    const int    sq   = 64 >> level;
++    const bool   can_leaf  = sq >= min_sq && sq <= max_sq;
++    const bool   can_split = level < 3 && (sq >> 1) >= min_sq;
++    const double leaf = can_leaf ? (double)satd[b] + lam * kLeafBits : 1e300;
++    if (!can_split) {
++        split_out[b] = 0;
++        return leaf;
++    }
++    // children of block b at the next level (raster within level)
++    const int per_row = 1 << level;  // blocks per row at this level
++    const int bx = (level == 0) ? 0 : (b - (level == 1 ? 1 : 5)) % per_row;
++    const int by = (level == 0) ? 0 : (b - (level == 1 ? 1 : 5)) / per_row;
++    const int child_base = (level == 0) ? 1 : (level == 1 ? 5 : 21);
++    const int child_per_row = per_row * 2;
++    double split = lam * kSplitBits;
++    for (int i = 0; i < 4; ++i) {
++        const int cx = bx * 2 + (i & 1), cy = by * 2 + (i >> 1);
++        split += metalav1_part_cost(satd, child_base + cy * child_per_row + cx, level + 1, lam, min_sq, max_sq, split_out);
++    }
++    split_out[b] = split < leaf;
++    return split < leaf ? split : leaf;
++}
++
++static void metalav1_write_pc_tree(PC_TREE* node, const uint8_t split[85], int b, int level) {
++    if (!node) return;
++    if (level == 3 || !split[b]) {
++        node->partition = PARTITION_NONE;
++        return;
++    }
++    node->partition     = PARTITION_SPLIT;
++    const int per_row   = 1 << level;
++    const int bx        = (level == 0) ? 0 : (b - (level == 1 ? 1 : 5)) % per_row;
++    const int by        = (level == 0) ? 0 : (b - (level == 1 ? 1 : 5)) / per_row;
++    const int child_base = (level == 0) ? 1 : (level == 1 ? 5 : 21);
++    for (int i = 0; i < 4; ++i) {
++        const int cx = bx * 2 + (i & 1), cy = by * 2 + (i >> 1);
++        metalav1_write_pc_tree(node->split[i], split, child_base + cy * per_row * 2 + cx, level + 1);
++    }
++}
++
++static bool metalav1_apply_gpu_intra_part(SequenceControlSet* scs, PictureControlSet* pcs, ModeDecisionContext* md_ctx,
++                                          uint32_t sb_origin_x, uint32_t sb_origin_y, uint8_t qindex) {
++    if (pcs->slice_type != I_SLICE || scs->super_block_size != 64 || !metalav1_svt_intra_part_enabled()) {
++        return false;
++    }
++    if (!md_ctx->pc_tree || md_ctx->pc_tree->bsize != BLOCK_64X64) {
++        return false;
++    }
++    const uint32_t frame_w = (uint32_t)pcs->ppcs->av1_cm->mi_cols << MI_SIZE_LOG2;
++    const uint32_t frame_h = (uint32_t)pcs->ppcs->av1_cm->mi_rows << MI_SIZE_LOG2;
++    if (sb_origin_x + 64 > frame_w || sb_origin_y + 64 > frame_h) {
++        return false;
++    }
++    uint32_t satd[85];
++    uint8_t  mode[85];
++    if (!metalav1_svt_get_sb_intra_part(pcs->picture_number, sb_origin_x >> 6, sb_origin_y >> 6, satd, mode)) {
++        return false;
++    }
++    static double lam_scale = -1.0;
++    if (lam_scale < 0.0) {
++        const char* e = getenv("METALAV1_GPU_PART_LAMBDA");
++        lam_scale     = e ? atof(e) : 1.0;
++    }
++    const double lam = lam_scale * (double)svt_aom_dc_quant_qtx(qindex, 0, EB_EIGHT_BIT);
++    // Respect exactly the square-size range PD1 will test (mirrors set_blocks_to_be_tested); a GPU
++    // choice outside it would leave regions with no tested block and corrupt the bitstream.
++    const DepthRemovalCtrls* dr     = &md_ctx->depth_removal_ctrls;
++    const int                min_sq = (dr->enabled && dr->disallow_below_64x64) ? 64
++                       : (dr->enabled && dr->disallow_below_32x32)              ? 32
++                       : (md_ctx->disallow_8x8 || (dr->enabled && dr->disallow_below_16x16)) ? 16
++                                                                                              : 8;
++    int max_sq = md_ctx->max_block_size;
++    if (pcs->mimic_only_tx_4x4) {
++        max_sq = MIN(max_sq, 8);
++    } else if (scs->static_config.max_tx_size == 32) {
++        max_sq = MIN(max_sq, 32);
++    } else {
++        max_sq = MIN(max_sq, 64);
++    }
++    if (min_sq > max_sq || max_sq < 8) {
++        return false;
++    }
++    uint8_t split[85];
++    metalav1_part_cost(satd, 0, 0, lam, min_sq, max_sq, split);
++    {
++        // DEBUG (METALAV1_GPU_PART_FORCE=64|32|16|8): uniform partition through the same override path.
++        static int force = -1;
++        if (force < 0) {
++            const char* e = getenv("METALAV1_GPU_PART_FORCE");
++            force         = e ? atoi(e) : 0;
++        }
++        if (force == 1) {  // deterministic pseudo-random mixed tree
++            uint32_t h = (sb_origin_x * 73856093u) ^ (sb_origin_y * 19349663u) ^ 0x9E3779B9u;
++            for (int b = 0; b < 85; ++b) {
++                h        = h * 1664525u + 1013904223u;
++                split[b] = (h >> 28) & 1;
++            }
++        } else if (force) {
++            for (int b = 0; b < 85; ++b) {
++                const int sz = b == 0 ? 64 : (b < 5 ? 32 : (b < 21 ? 16 : 8));
++                split[b]     = sz > force;
++            }
++        }
++    }
++    for (int b = 0; b < 85; ++b) {  // clamp (also applies to the debug forcing paths)
++        const int sq = b == 0 ? 64 : (b < 5 ? 32 : (b < 21 ? 16 : 8));
++        if (sq > max_sq) split[b] = 1;
++        if ((sq >> 1) < min_sq || sq == 8) split[b] = 0;
++    }
++    metalav1_write_pc_tree(md_ctx->pc_tree, split, 0, 0);
++    return true;
++}
++#endif
++
+ static void perform_pred_depth_refinement(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
+                                           MdScan* mds, const int mi_row, const int mi_col) {
+     // Get max/min PD0 selected block sizes
+@@ -2938,6 +3064,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+                     ed_ctx->md_ctx->is_subres_safe = (uint8_t)~0;
+                     // Signal initialized here; if needed, will be set in md_encode_block before MDS3
+                     md_ctx->need_hbd_comp_mds3 = 0;
++#ifdef METALAV1_ENABLE
++                    bool            gpu_part_applied = false;
++                    MetalAv1SbBrain gpu_brain;
++                    const int       gpu_brain_lvl  = metalav1_svt_brain_level();
++                    const uint32_t  gpu_brain_mask = metalav1_svt_brain_mask();
++                    const bool      has_gpu_brain  = (gpu_brain_lvl > 0 && pcs->slice_type != I_SLICE &&
++                                                pcs->temporal_layer_index >= 1 &&
++                                                metalav1_svt_get_sb_brain(pcs->picture_number,
++                                                                          sb_origin_x,
++                                                                          sb_origin_y,
++                                                                          scs->super_block_size,
++                                                                          &gpu_brain) != 0);
++                    if (has_gpu_brain && (gpu_brain_mask & 2u)) {
++                        // Temporal-importance-weighted depth pruning from GPU Lookahead Brain:
++                        //   T0 (base reference) is never pruned; T1 only on ultra-homogeneous SBs;
++                        //   T2+ (leaf/high-temporal frames = 75-87% of GOP) get full confidence-gated pruning!
++                        const bool is_leaf = (pcs->temporal_layer_index >= 2);
++                        const uint16_t th_64_32 = (gpu_brain_lvl >= 3) ? 110 : (gpu_brain_lvl == 2 ? 75 : 45);
++                        const uint16_t th_16_8  = (gpu_brain_lvl >= 3) ? 160 : (gpu_brain_lvl == 2 ? 120 : 80);
++                        const uint16_t var_64   = (gpu_brain_lvl >= 3) ? 1600 : (gpu_brain_lvl == 2 ? 900 : 400);
++
++                        if ((is_leaf || gpu_brain_lvl >= 2) &&
++                            gpu_brain.mv_spread_32 <= 1 && gpu_brain.mv_spread_16 <= 3 &&
++                            gpu_brain.split_gain_64_32 <= th_64_32 &&
++                            gpu_brain.split_gain_32_16 <= (th_64_32 + 40) &&
++                            gpu_brain.sb_var <= var_64 && gpu_brain.sad64_per_px_q4 <= 128) {
++                            md_ctx->depth_removal_ctrls.disallow_below_64x64 = 1;
++                        } else if (is_leaf &&
++                                   gpu_brain.mv_spread_16 <= 4 &&
++                                   gpu_brain.split_gain_16_8 <= th_16_8 &&
++                                   gpu_brain.sad64_per_px_q4 <= 160) {
++                            md_ctx->depth_removal_ctrls.disallow_below_16x16 = 1;
++                            md_ctx->depth_removal_ctrls.disallow_4x4         = 1;
++                        }
++                    }
++                    // DIAGNOSTIC ONLY (METALAV1_MD_ORACLE, never set in production): upper-bound probes for
++                    // GPU mode decision. bit1 = fixed 64x64 partition (PD0 skipped), bit2 = no blocks below 32x32.
++                    {
++                        static int md_oracle = -1;
++                        if (md_oracle < 0) {
++                            const char* e = getenv("METALAV1_MD_ORACLE");
++                            md_oracle     = e ? atoi(e) : 0;
++                        }
++                        if (md_oracle & 2) md_ctx->depth_removal_ctrls.disallow_below_64x64 = 1;
++                        if (md_oracle & 4) md_ctx->depth_removal_ctrls.disallow_below_32x32 = 1;
++                    }
++#endif
+                     bool skip_pd_pass_0 = (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_64x64 &&
+                                            (scs->super_block_size == 64 || ed_ctx->md_ctx->max_block_size == 64)) ||
+                         (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_32x32 &&
+@@ -3002,6 +3175,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+                         if (md_ctx->pd0_ctrls.pd0_level < PD0_LVL_6) {
+                             lpd1_detector_post_pd0(pcs, md_ctx, md_ctx->pc_tree);
+                         }
++#ifdef METALAV1_ENABLE
++                        // Stage 3a: GPU intra partition replaces PD0's decision on intra frames (exactly
++                        // that partition is then tested in PD1: pred-part-only + no NSQ).
++                        gpu_part_applied = metalav1_apply_gpu_intra_part(
++                            scs, pcs, md_ctx, sb_origin_x, sb_origin_y, sb_ptr->qindex);
++                        if (gpu_part_applied) {
++                            md_ctx->depth_refinement_ctrls.mode = PD0_DEPTH_PRED_PART_ONLY;
++                        }
++#endif
+                         // Force pred depth only for modes where that is not the default
+                         if (md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1) {
+                             ed_ctx->md_ctx->depth_refinement_ctrls.mode = PD0_DEPTH_PRED_PART_ONLY;
+@@ -3043,6 +3225,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+                     } else {
+                         svt_aom_sig_deriv_enc_dec_default(pcs, ed_ctx->md_ctx);
+                     }
++#ifdef METALAV1_ENABLE
++                    {
++                        // DIAGNOSTIC ONLY: bit0 = strip optional MD search (NSQ, tx-type search, PME, compound,
++                        // CfL/filter-intra/inter-intra, warp/OBMC) to bound candidate-evaluation savings.
++                        const char* e = getenv("METALAV1_MD_ORACLE");
++                        if (e && (atoi(e) & 1)) {
++                            md_ctx->md_disallow_nsq_search            = true;
++                            md_ctx->txt_ctrls.enabled                 = 0;
++                            md_ctx->md_pme_ctrls.enabled              = 0;
++                            md_ctx->bipred3x3_ctrls.enabled           = 0;
++                            md_ctx->unipred3x3_injection              = 0;
++                            md_ctx->inter_comp_ctrls.tot_comp_types   = 1;
++                            md_ctx->cfl_ctrls.enabled                 = 0;
++                            md_ctx->filter_intra_ctrls.enabled        = 0;
++                            md_ctx->inter_intra_comp_ctrls.enabled    = 0;
++                            md_ctx->wm_ctrls.enabled                  = 0;
++                            md_ctx->obmc_ctrls.enabled                = 0;
++                        }
++                    }
++                    if (has_gpu_brain && md_ctx->lpd1_ctrls.pd1_level == REGULAR_PD1) {
++                        const bool is_leaf = (pcs->temporal_layer_index >= 2);
++                        const uint16_t th_nsq = (gpu_brain_lvl >= 3) ? 130 : (gpu_brain_lvl == 2 ? 90 : 55);
++                        const uint16_t th_txt = (gpu_brain_lvl >= 3) ? 150 : (gpu_brain_lvl == 2 ? 105 : 65);
++                        // 1. Disable rectangular/T/AB NSQ splits on motion-coherent, isotropic SBs
++                        if ((gpu_brain_mask & 4u) && (is_leaf || gpu_brain_lvl >= 2) &&
++                            gpu_brain.mv_spread_32 <= 2 &&
++                            gpu_brain.split_gain_64_32 <= th_nsq &&
++                            gpu_brain.anisotropy <= 30) {
++                            md_ctx->md_disallow_nsq_search = true;
++                        }
++                        // 2. Skip redundant MD PME & exhaustive 16-transform-type search on smooth coherent leaf SBs
++                        if ((gpu_brain_mask & 8u) && is_leaf && gpu_brain.mv_spread_32 <= 2 &&
++                            gpu_brain.split_gain_32_16 <= th_txt &&
++                            gpu_brain.sad64_per_px_q4 <= 144) {
++                            md_ctx->md_pme_ctrls.enabled = 0;
++                            md_ctx->txt_ctrls.enabled    = 0;
++                        }
++                        // 3. Tighten trial RDOQ EOB cutoff on high-confidence leaf SBs (encode pass stays exact!)
++                        if ((gpu_brain_mask & 16u) && is_leaf && (gpu_brain_lvl >= 2 ||
++                            (gpu_brain.mv_spread_32 <= 2 && gpu_brain.split_gain_32_16 <= th_txt))) {
++                            if (md_ctx->rdoq_ctrls.eob_th > 25) {
++                                md_ctx->rdoq_ctrls.eob_th = (gpu_brain_lvl >= 3) ? 1 : 25;
++                            }
++                        }
++                        // 4. (V2 bit 5 = 32) Subpel Half-Pel SATD Gate: cap quarter-pel search when GPU proves
++                        //    half-pel gives negligible SATD gain on coherent leaf SBs!
++                        if ((gpu_brain_mask & 32u) && is_leaf &&
++                            gpu_brain.subpel_gain_pct <= 4 && gpu_brain.mv_spread_32 <= 2 &&
++                            md_ctx->md_subpel_me_ctrls.max_precision < HALF_PEL) {
++                            md_ctx->md_subpel_me_ctrls.max_precision = HALF_PEL;
++                        }
++                        // 5. (V2 bit 6 = 64) Ref-Dominance Compound/Bipred Gate: skip compound/bipred3x3
++                        //    when one reference dominates all others by >= 30% on a leaf SB!
++                        if ((gpu_brain_mask & 64u) && is_leaf && gpu_brain.ref_margin_pct >= 30) {
++                            md_ctx->bipred3x3_ctrls.enabled        = 0;
++                            md_ctx->unipred3x3_injection           = 0;
++                            md_ctx->inter_comp_ctrls.tot_comp_types = 1;
++                        }
++                        // 6. (V2 bit 7 = 128) Inter-vs-Intra Hadamard SATD Gate: disable expensive secondary
++                        //    intra tools when GPU proves Inter crushes Intra by >2x on a leaf SB!
++                        if ((gpu_brain_mask & 128u) && is_leaf &&
++                            gpu_brain.inter_satd_q4 * 2u < gpu_brain.intra_satd_q4) {
++                            md_ctx->cfl_ctrls.enabled              = 0;
++                            md_ctx->filter_intra_ctrls.enabled     = 0;
++                            md_ctx->inter_intra_comp_ctrls.enabled = 0;
++                        }
++                        // 7. (V2 bit 8 = 256) Coherent-Motion Warp/OBMC Gate: skip warped affine & OBMC on
++                        //    rigid translational leaf SBs (zero motion shear across 16x16 blocks)!
++                        if ((gpu_brain_mask & 256u) && is_leaf &&
++                            gpu_brain.mv_spread_32 <= 1 && gpu_brain.mv_spread_16 <= 3 &&
++                            gpu_brain.split_gain_64_32 <= th_nsq) {
++                            md_ctx->wm_ctrls.enabled   = 0;
++                            md_ctx->obmc_ctrls.enabled = 0;
++                        }
++                    }
++#endif
++#ifdef METALAV1_ENABLE
++                    if (gpu_part_applied) {
++                        md_ctx->md_disallow_nsq_search = true;  // square GPU partition only
++                    }
++#endif
+                     // If there is only one depth and no NSQ search at PD1, then the partition structure
+                     // is fixed.
+                     md_ctx->fixed_partition = md_ctx->pred_depth_only && md_ctx->md_disallow_nsq_search;
+diff --git a/Source/Lib/Codec/enc_intra_prediction.c b/Source/Lib/Codec/enc_intra_prediction.c
+index c891fe6..071ef47 100644
+--- a/Source/Lib/Codec/enc_intra_prediction.c
++++ b/Source/Lib/Codec/enc_intra_prediction.c
+@@ -13,6 +13,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "enc_intra_prediction.h"
++#ifdef METALAV1_ENABLE
++#include <stddef.h>
++#include "metalav1/svt_capture.h"
++#endif
+ #include "md_process.h"
+ #include "common_dsp_rtcd.h"
+ #include "transforms.h"
+@@ -172,6 +176,23 @@ static void build_intra_predictors(const MacroBlockD* xd, uint8_t* top_neigh_arr
+         }
+         left_col[-1] = above_row[-1];
+     }
++#ifdef METALAV1_ENABLE
++    // Verification-only capture of real (input, output) pairs (METALAV1_CAPTURE_DIR); no-op otherwise.
++    MetalAv1IntraCapture  cap_storage;
++    MetalAv1IntraCapture* cap = NULL;
++    if (!use_filter_intra && metalav1_capture_enabled()) {
++        cap = &cap_storage;
++        memset(cap, 0, offsetof(MetalAv1IntraCapture, pred));
++        cap->magic         = 0x52544E49u; // 'INTR'
++        cap->tx_size       = (uint8_t)tx_size;
++        cap->mode          = (uint8_t)mode;
++        cap->p_angle       = (uint16_t)p_angle;
++        cap->dc_have_left  = n_left_px > 0;
++        cap->dc_have_above = n_top_px > 0;
++        memcpy(cap->raw_above, above_row - 16, METALAV1_CAP_EDGE_LEN);
++        memcpy(cap->raw_left, left_col - 16, METALAV1_CAP_EDGE_LEN);
++    }
++#endif
+     if (use_filter_intra) {
+         svt_av1_filter_intra_predictor(dst, dst_stride, tx_size, above_row, left_col, filter_intra_mode);
+         return;
+@@ -189,30 +210,62 @@ static void build_intra_predictors(const MacroBlockD* xd, uint8_t* top_neigh_arr
+                 const int32_t ab_le = need_above_left ? 1 : 0;
+                 if (need_above && need_left && (txwpx + txhpx >= 24)) {
+                     filter_intra_edge_corner(above_row, left_col);
++#ifdef METALAV1_ENABLE
++                    if (cap) cap->corner = 1;
++#endif
+                 }
++#ifdef METALAV1_ENABLE
++                if (cap) cap->ab_le = (uint8_t)ab_le;
++#endif
+                 if (need_above && n_top_px > 0) {
+                     const int32_t strength = svt_aom_intra_edge_filter_strength(txwpx, txhpx, p_angle - 90, filt_type);
+                     const int32_t n_px     = n_top_px + ab_le + (need_right ? txhpx : 0);
+                     svt_av1_filter_intra_edge(above_row - ab_le, n_px, strength);
++#ifdef METALAV1_ENABLE
++                    if (cap) {
++                        cap->strength_above = (uint8_t)strength;
++                        cap->n_filt_above   = (uint16_t)n_px;
++                    }
++#endif
+                 }
+                 if (need_left && n_left_px > 0) {
+                     const int32_t strength = svt_aom_intra_edge_filter_strength(txhpx, txwpx, p_angle - 180, filt_type);
+                     const int32_t n_px     = n_left_px + ab_le + (need_bottom ? txwpx : 0);
+                     svt_av1_filter_intra_edge(left_col - ab_le, n_px, strength);
++#ifdef METALAV1_ENABLE
++                    if (cap) {
++                        cap->strength_left = (uint8_t)strength;
++                        cap->n_filt_left   = (uint16_t)n_px;
++                    }
++#endif
+                 }
+             }
+             upsample_above = svt_aom_use_intra_edge_upsample(txwpx, txhpx, p_angle - 90, filt_type);
+             if (need_above && upsample_above) {
+                 const int32_t n_px = txwpx + (need_right ? txhpx : 0);
+                 svt_av1_upsample_intra_edge(above_row, n_px);
++#ifdef METALAV1_ENABLE
++                if (cap) cap->n_up_above = (uint16_t)n_px;
++#endif
+             }
+             upsample_left = svt_aom_use_intra_edge_upsample(txhpx, txwpx, p_angle - 180, filt_type);
+             if (need_left && upsample_left) {
+                 const int32_t n_px = txhpx + (need_bottom ? txwpx : 0);
+                 svt_av1_upsample_intra_edge(left_col, n_px);
++#ifdef METALAV1_ENABLE
++                if (cap) cap->n_up_left = (uint16_t)n_px;
++#endif
+             }
+         }
+         svt_aom_dr_predictor(dst, dst_stride, tx_size, above_row, left_col, upsample_above, upsample_left, p_angle);
++#ifdef METALAV1_ENABLE
++        if (cap) {
++            cap->upsample_above = (uint8_t)(need_above && upsample_above);
++            cap->upsample_left  = (uint8_t)(need_left && upsample_left);
++            for (int32_t r = 0; r < txhpx; ++r) memcpy(cap->pred + r * txwpx, dst + r * dst_stride, txwpx);
++            metalav1_capture_intra(cap);
++        }
++#endif
+         return;
+     }
+ 
+@@ -222,6 +275,12 @@ static void build_intra_predictors(const MacroBlockD* xd, uint8_t* top_neigh_arr
+     } else {
+         svt_aom_eb_pred[mode][tx_size](dst, dst_stride, above_row, left_col);
+     }
++#ifdef METALAV1_ENABLE
++    if (cap) {
++        for (int32_t r = 0; r < txhpx; ++r) memcpy(cap->pred + r * txwpx, dst + r * dst_stride, txwpx);
++        metalav1_capture_intra(cap);
++    }
++#endif
+ }
+ #if CONFIG_ENABLE_HIGH_BIT_DEPTH
+ static void build_intra_predictors_high(const MacroBlockD* xd,
+diff --git a/Source/Lib/Codec/full_loop.c b/Source/Lib/Codec/full_loop.c
+index af34d10..ee51b44 100644
+--- a/Source/Lib/Codec/full_loop.c
++++ b/Source/Lib/Codec/full_loop.c
+@@ -18,6 +18,10 @@
+ #include "sequence_control_set.h"
+ #include "utility.h"
+ #include "ac_bias.h"
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++#include "metalav1/svt_capture.h"
++#endif
+ 
+ const int av1_get_tx_scale_tab[TX_SIZES_ALL] = {0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 1, 2, 2, 0, 0, 0, 0, 1, 1};
+ 
+@@ -1813,6 +1817,14 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
+             (ctx->rdoq_ctrls.skip_uv && component_type != COMPONENT_LUMA)) {
+             perform_rdoq = 0;
+         }
++#ifdef METALAV1_ENABLE
++        // Skip expensive scalar trellis RDOQ (svt_av1_optimize_b) during draft PD_PASS_0
++        // (coefficients are never coded to the bitstream; PD_PASS_1 & encode_pass still run full exact RDOQ!).
++        if (perform_rdoq && ctx->pd_pass == PD_PASS_0 &&
++            metalav1_svt_brain_level() >= 1 && (metalav1_svt_brain_mask() & 1u)) {
++            perform_rdoq = 0;
++        }
++#endif
+     }
+     if (perform_rdoq) {
+ #if CONFIG_ENABLE_HIGH_BIT_DEPTH
+@@ -1867,7 +1879,7 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
+         // eob_perc >= th  <=>  eob*100 >= th*(w*h) for positive integers; avoids a per-TU divide.
+         const int eob_scaled = (*eob) * 100;
+         const int wh         = width * height;
+-        if (eob_scaled >= ctx->rdoq_ctrls.eob_th * wh) {
++        if (!is_encode_pass && eob_scaled >= ctx->rdoq_ctrls.eob_th * wh) {
+             perform_rdoq = 0;
+         }
+         if (perform_rdoq && (eob_scaled >= ctx->rdoq_ctrls.eob_fast_th * wh)) {
+@@ -1961,6 +1973,25 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
+     (void)hbd;
+ #endif
+     {
++#ifdef METALAV1_ENABLE
++        // Verification-only capture (METALAV1_CAPTURE_DIR): snapshot the prediction before the call
++        // (pred and recon buffers may alias), then the reconstruction after it.
++        MetalAv1ReconCapture  cap_storage;
++        MetalAv1ReconCapture* cap      = NULL;
++        const uint8_t         lossless = svt_av1_is_lossless_segment(pcs, ctx->blk_ptr->segment_id);
++        const int32_t         txw      = tx_size_wide[txsize], txh = tx_size_high[txsize];
++        if (!lossless && metalav1_capture_enabled()) {
++            cap          = &cap_storage;
++            cap->magic   = 0x4E434552u; // 'RECN'
++            cap->tx_size = (uint8_t)txsize;
++            cap->tx_type = (uint8_t)transform_type;
++            cap->eob     = (uint16_t)eob;
++            const int32_t ncoef = AOMMIN(txw, 32) * AOMMIN(txh, 32);
++            memcpy(cap->coeff, rec_coeff_buffer + coeff_offset, (size_t)ncoef * sizeof(int32_t));
++            for (int32_t r = 0; r < txh; ++r)
++                memcpy(cap->pred + r * txw, pred_buffer + pred_offset + r * pred_stride, (size_t)txw);
++        }
++#endif
+         svt_aom_inv_transform_recon8bit(rec_coeff_buffer + coeff_offset,
+                                         pred_buffer + pred_offset,
+                                         pred_stride,
+@@ -1971,6 +2002,13 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
+                                         component_type,
+                                         eob,
+                                         svt_av1_is_lossless_segment(pcs, ctx->blk_ptr->segment_id));
++#ifdef METALAV1_ENABLE
++        if (cap) {
++            for (int32_t r = 0; r < txh; ++r)
++                memcpy(cap->recon + r * txw, rec_buffer + rec_offset + r * rec_stride, (size_t)txw);
++            metalav1_capture_recon(cap);
++        }
++#endif
+     }
+ }
+ 
+diff --git a/Source/Lib/Codec/me_process.c b/Source/Lib/Codec/me_process.c
+index 1d4d2d0..7449a56 100644
+--- a/Source/Lib/Codec/me_process.c
++++ b/Source/Lib/Codec/me_process.c
+@@ -33,6 +33,9 @@
+ #include "firstpass.h"
+ #include "initial_rc_process.h"
+ #include "enc_mode_config.h"
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++#endif
+ 
+ /* --32x32-
+ |00||01|
+@@ -268,6 +271,9 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
+                             pcs->me_processed_b64_count++;
+                             // We need to finish ME for all SBs to do GM
+                             if (pcs->me_processed_b64_count == pcs->b64_total_count) {
++#ifdef METALAV1_ENABLE
++                                metalav1_svt_release_frame_me(pcs->picture_number);
++#endif
+ #if CONFIG_ENABLE_GLOBAL_MOTION
+                                 if (pcs->gm_ctrls.enabled && (!pcs->gm_ctrls.pp_enabled || pcs->gm_pp_detected)) {
+                                     svt_aom_global_motion_estimation(pcs, input_pic);
+diff --git a/Source/Lib/Codec/motion_estimation.c b/Source/Lib/Codec/motion_estimation.c
+index d395874..337b270 100644
+--- a/Source/Lib/Codec/motion_estimation.c
++++ b/Source/Lib/Codec/motion_estimation.c
+@@ -29,6 +29,9 @@
+ #include "svt_log.h"
+ #include "resize.h"
+ #include "enc_mode_config.h"
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++#endif
+ 
+ /********************************************
+  * Constants
+@@ -2967,6 +2970,39 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
+     return true;
+ }
+ 
++#ifdef METALAV1_ENABLE
++// DIAGNOSTIC (METALAV1_ME_VERIFY=1): run CPU ME after the GPU result for every SB, keep the CPU
++// result (encode unchanged), and count where GPU ME differs. Report printed at exit.
++#include <stdatomic.h>
++#include <pthread.h>
++static _Atomic uint64_t mav1_v_refs, mav1_v_doref_diff, mav1_v_hme_diff, mav1_v_parts[4], mav1_v_mv_diff[4],
++    mav1_v_sad_diff[4], mav1_v_sbs;
++static void mav1_me_verify_report(void) {
++    if (!atomic_load(&mav1_v_sbs)) return;
++    static const char* names[4] = {"64x64", "32x32", "16x16", "8x8"};
++    fprintf(stderr, "[MetalAV1 ME verify] SBs=%llu refs=%llu do_ref differs=%llu HME center differs=%llu\n",
++            (unsigned long long)mav1_v_sbs, (unsigned long long)mav1_v_refs,
++            (unsigned long long)mav1_v_doref_diff, (unsigned long long)mav1_v_hme_diff);
++    for (int k = 0; k < 4; ++k)
++        fprintf(stderr, "[MetalAV1 ME verify] %-5s partitions=%llu MV differs=%llu (%.2f%%) SAD differs=%llu (%.2f%%)\n",
++                names[k], (unsigned long long)mav1_v_parts[k], (unsigned long long)mav1_v_mv_diff[k],
++                mav1_v_parts[k] ? 100.0 * mav1_v_mv_diff[k] / mav1_v_parts[k] : 0.0,
++                (unsigned long long)mav1_v_sad_diff[k],
++                mav1_v_parts[k] ? 100.0 * mav1_v_sad_diff[k] / mav1_v_parts[k] : 0.0);
++}
++static pthread_once_t mav1_verify_once = PTHREAD_ONCE_INIT;
++static int            mav1_verify_on   = 0;
++static void           mav1_verify_init(void) {
++    const char* e  = getenv("METALAV1_ME_VERIFY");
++    mav1_verify_on = (e && atoi(e)) ? 1 : 0;
++    if (mav1_verify_on) atexit(mav1_me_verify_report);
++}
++static int mav1_me_verify_enabled(void) {
++    pthread_once(&mav1_verify_once, mav1_verify_init);
++    return mav1_verify_on;
++}
++#endif
++
+ EbErrorType svt_aom_motion_estimation_b64(
+     PictureParentControlSet* pcs, // input parameter, Picture Control Set Ptr
+     uint32_t                 b64_index, // input parameter, SB Index
+@@ -2998,6 +3034,103 @@ EbErrorType svt_aom_motion_estimation_b64(
+     // processed b64, which can drive an out-of-bounds reference fetch in inter prediction
+     // (observed as a SIGSEGV in svt_av1_convolve_2d_copy_sr_neon on edge SBs at >=1080p RTC).
+     init_me_hme_data(me_ctx);
++#ifdef METALAV1_ENABLE
++    bool gpu_me_hit = false;
++    if (me_ctx->me_type == ME_OPEN_LOOP) {
++        uint64_t gpu_hme_sad[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
++        int16_t  gpu_hme_sc_x[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
++        int16_t  gpu_hme_sc_y[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
++        if (metalav1_svt_fetch_sb_me(pcs->picture_number,
++                                     b64_index,
++                                     num_of_list_to_search,
++                                     me_ctx->num_of_ref_pic_to_search,
++                                     me_ctx->p_sb_best_sad,
++                                     me_ctx->p_sb_best_mv,
++                                     me_ctx->zz_sad,
++                                     gpu_hme_sad,
++                                     gpu_hme_sc_x,
++                                     gpu_hme_sc_y)) {
++            uint64_t best_cost   = (uint64_t)~0;
++            uint32_t best_zz_sad = MAX_U32;
++            for (uint32_t li = 0; li < num_of_list_to_search; ++li) {
++                for (uint8_t ri = 0; ri < me_ctx->num_of_ref_pic_to_search[li]; ++ri) {
++                    const uint8_t active                    = (gpu_hme_sad[li][ri] < 0x7FFFFFFFull) ? 1 : 0;
++                    me_ctx->search_results[li][ri].do_ref   = active;
++                    me_ctx->search_results[li][ri].hme_sad  = active ? gpu_hme_sad[li][ri] : MAX_U32;
++                    me_ctx->search_results[li][ri].hme_sc_x = gpu_hme_sc_x[li][ri];
++                    me_ctx->search_results[li][ri].hme_sc_y = gpu_hme_sc_y[li][ri];
++                    if (active && me_ctx->zz_sad[li][ri] < best_zz_sad) {
++                        best_zz_sad = me_ctx->zz_sad[li][ri];
++                    }
++                    if (active && gpu_hme_sad[li][ri] < best_cost) {
++                        best_cost             = gpu_hme_sad[li][ri];
++                        me_ctx->best_list_idx = li;
++                        me_ctx->best_ref_idx  = ri;
++                    }
++                }
++            }
++            if (me_static_b64_bypass(me_ctx, me_ctx->zz_sad[0][0])) {
++                // Static bypass expects zero MVs for L0/R0 (init_me_hme_data zeroes them on CPU path;
++                // GPU fetch already populated non-zero MVs, so zero L0/R0 MVs here!).
++                svt_memset(me_ctx->p_sb_best_mv[0][0], 0, sizeof(me_ctx->p_sb_best_mv[0][0]));
++            } else {
++                // Mirror SVT-AV1 zz_sad & safe_limit_zz_th reference pruning
++                const uint32_t zz_th = me_ctx->me_hme_prune_ctrls.zz_sad_th;
++                if (!frame_is_boosted(pcs) && best_zz_sad < zz_th) {
++                    const uint32_t zz_sad_pct = me_ctx->me_hme_prune_ctrls.zz_sad_pct;
++                    for (uint32_t li = 0; li < num_of_list_to_search; ++li) {
++                        for (uint8_t ri = 1; ri < me_ctx->num_of_ref_pic_to_search[li]; ++ri) {
++                            if ((me_ctx->zz_sad[li][ri] - best_zz_sad) * 100 > (zz_sad_pct * best_zz_sad)) {
++                                me_ctx->search_results[li][ri].do_ref = 0;
++                            }
++                        }
++                    }
++                }
++                const uint32_t safe_limit_zz_th = me_ctx->me_safe_limit_zz_th;
++                if (safe_limit_zz_th && pcs->hierarchical_levels > 0 && num_of_list_to_search == 2 &&
++                    frame_is_leaf(pcs) && pcs->similar_brightness_refs &&
++                    me_ctx->zz_sad[0][0] < safe_limit_zz_th && me_ctx->zz_sad[1][0] < safe_limit_zz_th) {
++                    for (uint32_t li = 0; li < num_of_list_to_search; ++li) {
++                        for (uint8_t ri = 1; ri < me_ctx->num_of_ref_pic_to_search[li]; ++ri) {
++                            me_ctx->search_results[li][ri].do_ref = 0;
++                        }
++                    }
++                }
++                if (prune_ref) {
++                    hme_prune_ref_and_adjust_sr(me_ctx);
++                    if (me_ctx->me_hme_prune_ctrls.enable_me_hme_ref_pruning) {
++                        me_prune_ref(me_ctx);
++                    }
++                }
++            }
++            gpu_me_hit = true;
++        }
++    }
++    // Verify mode: snapshot the GPU result, then let the CPU path run from a clean state.
++    static __thread struct {
++        uint32_t sad[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST][85];
++        uint32_t mv[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST][85];
++        uint8_t  do_ref[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
++        int16_t  sc_x[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
++        int16_t  sc_y[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST];
++    } mav1_gpu_snap;
++    bool mav1_verify_now = false;
++    if (gpu_me_hit && mav1_me_verify_enabled()) {
++        for (uint32_t li = 0; li < num_of_list_to_search; ++li)
++            for (uint8_t ri = 0; ri < me_ctx->num_of_ref_pic_to_search[li]; ++ri) {
++                memcpy(mav1_gpu_snap.sad[li][ri], me_ctx->p_sb_best_sad[li][ri], sizeof(mav1_gpu_snap.sad[li][ri]));
++                memcpy(mav1_gpu_snap.mv[li][ri], me_ctx->p_sb_best_mv[li][ri], sizeof(mav1_gpu_snap.mv[li][ri]));
++                mav1_gpu_snap.do_ref[li][ri] = me_ctx->search_results[li][ri].do_ref;
++                mav1_gpu_snap.sc_x[li][ri]   = me_ctx->search_results[li][ri].hme_sc_x;
++                mav1_gpu_snap.sc_y[li][ri]   = me_ctx->search_results[li][ri].hme_sc_y;
++            }
++        init_me_hme_data(me_ctx);
++        gpu_me_hit      = false;
++        mav1_verify_now = true;
++    }
++    if (!gpu_me_hit)
++#endif
++    {
+     // The list0/ref0 zero-MV SAD is used by both the static-block bypass and the HME zz SAD init.
+     const uint32_t l0r0_zz_sad = me_ctx->me_static_b64_th || me_ctx->me_early_exit_th || me_ctx->me_safe_limit_zz_th
+         ? get_zz_sad(me_ctx->me_ds_ref_array[0][0].picture_ptr,
+@@ -3027,6 +3160,30 @@ EbErrorType svt_aom_motion_estimation_b64(
+             me_prune_ref(me_ctx);
+         }
+     }
++    }
++#ifdef METALAV1_ENABLE
++    if (mav1_verify_now) {
++        atomic_fetch_add(&mav1_v_sbs, 1);
++        for (uint32_t li = 0; li < num_of_list_to_search; ++li)
++            for (uint8_t ri = 0; ri < me_ctx->num_of_ref_pic_to_search[li]; ++ri) {
++                atomic_fetch_add(&mav1_v_refs, 1);
++                const uint8_t cpu_do = me_ctx->search_results[li][ri].do_ref;
++                if (cpu_do != mav1_gpu_snap.do_ref[li][ri]) atomic_fetch_add(&mav1_v_doref_diff, 1);
++                if (me_ctx->search_results[li][ri].hme_sc_x != mav1_gpu_snap.sc_x[li][ri] ||
++                    me_ctx->search_results[li][ri].hme_sc_y != mav1_gpu_snap.sc_y[li][ri])
++                    atomic_fetch_add(&mav1_v_hme_diff, 1);
++                if (!cpu_do || !mav1_gpu_snap.do_ref[li][ri]) continue;  // compare searched refs only
++                for (int k = 0; k < 85; ++k) {
++                    const int cls = k == 0 ? 0 : (k < 5 ? 1 : (k < 21 ? 2 : 3));
++                    atomic_fetch_add(&mav1_v_parts[cls], 1);
++                    if (me_ctx->p_sb_best_mv[li][ri][k] != mav1_gpu_snap.mv[li][ri][k])
++                        atomic_fetch_add(&mav1_v_mv_diff[cls], 1);
++                    if (me_ctx->p_sb_best_sad[li][ri][k] != mav1_gpu_snap.sad[li][ri][k])
++                        atomic_fetch_add(&mav1_v_sad_diff[cls], 1);
++                }
++            }
++    }
++#endif
+ 
+     if (me_ctx->me_type != ME_MCTF) {
+         {
+diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
+index 19d6648..794f9cc 100644
+--- a/Source/Lib/Codec/pd_process.c
++++ b/Source/Lib/Codec/pd_process.c
+@@ -33,6 +33,10 @@
+ #include "resize.h"
+ #include "svt_malloc.h"
+ #include "inter_prediction.h"
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++#include "motion_estimation.h"
++#endif
+ #include "aom_dsp_rtcd.h"
+ 
+ #include "pic_operators.h"
+@@ -4257,6 +4261,127 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+     return similar_brightness_refs;
+ }
+ 
++#ifdef METALAV1_ENABLE
++// MetalAV1: build the exact SVT open-loop ME request (per-preset/QP search areas from
++// svt_aom_sig_deriv_me, refs, HME planes) for one picture and submit it to the GPU asynchronously.
++// The pipeline dedupes by picture number, so calling it more than once per picture is harmless.
++static void metalav1_submit_pcs_me(SequenceControlSet* scs, PictureParentControlSet* pcs) {
++    // Stage 3a: intra pictures get the GPU open-loop intra partition analysis instead of ME.
++    if (pcs->slice_type == I_SLICE && scs->b64_size == 64 && metalav1_svt_intra_part_enabled() &&
++        pcs->pa_ref_pic_wrapper != NULL) {
++        EbPaReferenceObject* pa = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
++        if (pa && pa->input_padded_pic && pa->input_padded_pic->y_buffer) {
++            EbPictureBufferDesc*    sf  = pa->input_padded_pic;
++            const MetalAv1PlaneDesc src = {sf->y_buffer, sf->width, sf->height, sf->y_stride, sf->border};
++            metalav1_svt_submit_intra_part(pcs->picture_number,
++                                           &src,
++                                           (pcs->aligned_width + 63) / 64,
++                                           (pcs->aligned_height + 63) / 64);
++        }
++    }
++    if (metalav1_svt_is_enabled() && pcs->slice_type != I_SLICE &&
++        !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
++        !svt_aom_is_pic_skipped(pcs) && pcs->pa_ref_pic_wrapper != NULL) {
++        EbPaReferenceObject* pa_ref = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
++        if (pa_ref && pa_ref->input_padded_pic && pa_ref->input_padded_pic->y_buffer) {
++            // Query SVT-AV1's exact per-preset/QP ME & HME configuration instead of hardcoding!
++            MeContext tmp_me_ctx;
++            memset(&tmp_me_ctx, 0, sizeof(tmp_me_ctx));
++            tmp_me_ctx.me_type = ME_OPEN_LOOP;
++            svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
++
++            MetalAv1FrameMeRequest mreq;
++            memset(&mreq, 0, sizeof(mreq));
++            mreq.picture_number = pcs->picture_number;
++            mreq.aligned_width  = pcs->aligned_width;
++            mreq.aligned_height = pcs->aligned_height;
++            mreq.sbs_x          = (pcs->aligned_width + scs->b64_size - 1) / scs->b64_size;
++            mreq.sbs_y          = (pcs->aligned_height + scs->b64_size - 1) / scs->b64_size;
++            mreq.sub_sad        = (tmp_me_ctx.me_search_method == SUB_SAD_SEARCH) ? 1 : 0;
++            mreq.enable_hme_l0  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level0_flag;
++            mreq.enable_hme_l1  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level1_flag;
++            mreq.is_ref         = pcs->is_ref ? 1 : 0;
++        mreq.enc_mode       = (uint8_t)scs->static_config.enc_mode;
++            if (tmp_me_ctx.me_hme_prune_ctrls.enable_me_hme_ref_pruning &&
++                tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th != (uint16_t)~0) {
++                mreq.hme_prune_pct = tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th;
++            }
++
++            EbPictureBufferDesc* sf = pa_ref->input_padded_pic;
++            mreq.src_full = (MetalAv1PlaneDesc){sf->y_buffer, sf->width, sf->height, sf->y_stride, sf->border};
++            if (pa_ref->quarter_downsampled_picture_ptr) {
++                EbPictureBufferDesc* sq = pa_ref->quarter_downsampled_picture_ptr;
++                mreq.src_quarter = (MetalAv1PlaneDesc){sq->y_buffer, sq->width, sq->height, sq->y_stride, sq->border};
++            }
++            if (pa_ref->sixteenth_downsampled_picture_ptr) {
++                EbPictureBufferDesc* ss = pa_ref->sixteenth_downsampled_picture_ptr;
++                mreq.src_sixteenth = (MetalAv1PlaneDesc){ss->y_buffer, ss->width, ss->height, ss->y_stride, ss->border};
++            }
++
++            const int32_t sa_min_w   = MAX(8, (int32_t)tmp_me_ctx.me_sa.sa_min.width);
++            const int32_t sa_min_h   = MAX(3, (int32_t)tmp_me_ctx.me_sa.sa_min.height);
++            const int32_t sa_max_w   = MAX(sa_min_w, (int32_t)tmp_me_ctx.me_sa.sa_max.width);
++            const int32_t sa_max_h   = MAX(sa_min_h, (int32_t)tmp_me_ctx.me_sa.sa_max.height);
++            const int32_t hme0_min_w = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.width);
++            const int32_t hme0_min_h = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.height);
++            const int32_t hme0_max_w = MAX(hme0_min_w, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.width);
++            const int32_t hme0_max_h = MAX(hme0_min_h, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.height);
++            const int32_t hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
++            const int32_t hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
++
++            const uint8_t ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
++            bool refs_ok = true;
++            for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST && refs_ok; ++li) {
++                for (uint8_t ri = 0; ri < ref_counts[li]; ++ri) {
++                    if (mreq.num_refs >= METALAV1_SVT_MAX_TOTAL_REFS || !pcs->ref_pa_pic_ptr_array[li][ri]) {
++                        refs_ok = false;
++                        break;
++                    }
++                    EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
++                    if (!robj || !robj->input_padded_pic || !robj->input_padded_pic->y_buffer) {
++                        refs_ok = false;
++                        break;
++                    }
++                    MetalAv1RefDesc* rd = &mreq.refs[mreq.num_refs++];
++                    rd->picture_number  = robj->picture_number;
++                    rd->list_index      = li;
++                    rd->ref_index       = ri;
++                    EbPictureBufferDesc* rf = robj->input_padded_pic;
++                    rd->full = (MetalAv1PlaneDesc){rf->y_buffer, rf->width, rf->height, rf->y_stride, rf->border};
++                    if (robj->quarter_downsampled_picture_ptr) {
++                        EbPictureBufferDesc* rq = robj->quarter_downsampled_picture_ptr;
++                        rd->quarter = (MetalAv1PlaneDesc){rq->y_buffer, rq->width, rq->height, rq->y_stride, rq->border};
++                    }
++                    if (robj->sixteenth_downsampled_picture_ptr) {
++                        EbPictureBufferDesc* rs = robj->sixteenth_downsampled_picture_ptr;
++                        rd->sixteenth = (MetalAv1PlaneDesc){rs->y_buffer, rs->width, rs->height, rs->y_stride, rs->border};
++                    }
++                    int64_t raw_dist = (int64_t)pcs->picture_number - (int64_t)robj->picture_number;
++                    uint16_t abs_d   = (uint16_t)(raw_dist < 0 ? -raw_dist : raw_dist);
++                    uint16_t dist    = svt_aom_get_scaled_picture_distance(abs_d);
++                    if (dist < 1) dist = 1;
++                    // Exact SVT total search area -> half-width radius, capped for GPU SRAM occupancy
++                    int32_t sw_tot = MIN(sa_min_w * (int32_t)dist, sa_max_w);
++                    int32_t sh_tot = MIN(sa_min_h * (int32_t)dist, sa_max_h);
++                    rd->me_rx      = MIN(MAX(4, sw_tot >> 1), 16);
++                    rd->me_ry      = MIN(MAX(2, sh_tot >> 1), 12);
++                    // HME L0 total search area across 2x2 regions -> single wide GPU L0 radius (capped at +-32 = +-128 full-pel!)
++                    int32_t h0_w   = MIN(hme0_min_w * (int32_t)dist * 2, hme0_max_w);
++                    int32_t h0_h   = MIN(hme0_min_h * (int32_t)dist * 2, hme0_max_h);
++                    rd->hme_l0_rx  = MIN(MAX(8, h0_w >> 1), 32);
++                    rd->hme_l0_ry  = MIN(MAX(6, h0_h >> 1), 24);
++                    rd->hme_l1_rx  = hme1_rx;
++                    rd->hme_l1_ry  = hme1_ry;
++                }
++            }
++            if (refs_ok && mreq.num_refs > 0) {
++                metalav1_svt_submit_frame_me_async(&mreq);
++            }
++        }
++    }
++}
++#endif
++
+ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
+     EbObjectWrapper* me_wrapper;
+     EbObjectWrapper* out_results_wrapper;
+@@ -4356,6 +4481,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+     // Snapshot the count, pcs can get reset at the last iteration
+     const uint32_t me_segments_total_count = pcs->me_segments_total_count;
+ 
++#ifdef METALAV1_ENABLE
++    metalav1_submit_pcs_me(scs, pcs);  // no-op if pre-submitted from process_pics()
++#endif
++
+     for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
+         // Get Empty Results Object
+         svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
+@@ -5148,6 +5277,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+         }
+     }
+ 
++#ifdef METALAV1_ENABLE
++    // MetalAV1: queue GPU ME for the whole mini-GOP (decode order) before any picture is released
++    // to the ME threads, so GPU work overlaps CPU work instead of each picture waiting on its own
++    // GPU job. Mirrors the only ref-count adjustment send_picture_out() makes for non-RTC configs
++    // (similar-brightness leaf-layer clamp), so each request is identical to the late hook's.
++    if (metalav1_svt_is_enabled() && !scs->static_config.rtc) {
++        for (uint32_t pic_i = 0; pic_i < mg_size; ++pic_i) {
++            PictureParentControlSet* p = ctx->mg_pictures_array[pic_i];
++            if (svt_aom_is_delayed_intra(p)) {
++                continue;
++            }
++            p->similar_brightness_refs = get_similar_ref_brightness(p);
++            if (scs->mrp_ctrls.safe_limit_nref == 2 && p->slice_type == B_SLICE && p->hierarchical_levels > 0 &&
++                (p->temporal_layer_index >= p->hierarchical_levels - 1) && p->similar_brightness_refs) {
++                p->ref_list0_count_try = MIN(p->ref_list0_count_try, 1);
++                p->ref_list1_count_try = MIN(p->ref_list1_count_try, 1);
++            }
++            metalav1_submit_pcs_me(scs, p);
++        }
++    }
++#endif
+     for (uint32_t pic_i = 0; pic_i < mg_size; ++pic_i) {
+         pcs = ctx->mg_pictures_array[pic_i];
+         if (svt_aom_is_delayed_intra(pcs)) {
+diff --git a/Source/Lib/Codec/svt_threads.c b/Source/Lib/Codec/svt_threads.c
+index 17470d4..68d41b3 100644
+--- a/Source/Lib/Codec/svt_threads.c
++++ b/Source/Lib/Codec/svt_threads.c
+@@ -111,6 +111,21 @@ static void* svt_thread_trampoline(void* p) {
+ 
+     if (name[0]) {
+         svt_thread_self_setname(name);
++#if defined(__APPLE__) && defined(METALAV1_ENABLE)
++        {
++            const char* env_qos = getenv("METALAV1_QOS");
++            if (!env_qos || atoi(env_qos) != 0) {
++                if (strcmp(name, "svt-md") == 0 || strcmp(name, "svt-cdef") == 0 ||
++                    strcmp(name, "svt-rest") == 0 || strcmp(name, "svt-dlf") == 0) {
++                    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++                } else if (strcmp(name, "svt-me") == 0 || strcmp(name, "svt-tpl") == 0 ||
++                           strcmp(name, "svt-picana") == 0 || strcmp(name, "svt-ec") == 0 ||
++                           strcmp(name, "svt-srcops") == 0 || strcmp(name, "svt-mdcfg") == 0) {
++                    (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++                }
++            }
++        }
++#endif
+ #if SVT_AV1_NVTX
+         // syscall(SYS_gettid) instead of gettid(): gettid() needs glibc 2.30+
+         // (Aug 2019); the raw syscall works on older glibc and musl too.
+diff --git a/Source/Lib/Globals/enc_handle.c b/Source/Lib/Globals/enc_handle.c
+index 342fb13..d6e68b9 100644
+--- a/Source/Lib/Globals/enc_handle.c
++++ b/Source/Lib/Globals/enc_handle.c
+@@ -33,6 +33,9 @@
+ #include "initial_rc_process.h"
+ #include "src_ops_process.h"
+ #include "pic_manager_process.h"
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++#endif
+ #include "rc_process.h"
+ #include "md_config_process.h"
+ #include "enc_dec_process.h"
+@@ -788,6 +791,19 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
+             scs->motion_estimation_process_init_count = me_proc;
+         }
+     }
++#ifdef METALAV1_ENABLE
++    metalav1_svt_configure((int)scs->static_config.enc_mode);
++    if (metalav1_svt_is_enabled() && lp != PARALLEL_LEVEL_1) {
++        const uint32_t md_boost = metalav1_svt_md_thread_boost();
++        if (md_boost > 0) {
++            const uint32_t new_md = clamp(scs->enc_dec_process_init_count + md_boost,
++                                          scs->enc_dec_process_init_count,
++                                          max_md_proc);
++            scs->total_process_init_count += (new_md - scs->enc_dec_process_init_count);
++            scs->enc_dec_process_init_count = new_md;
++        }
++    }
++#endif
+     scs->total_process_init_count += 6; // single processes count
+     if (scs->static_config.pass == 0 || scs->static_config.pass == 2) {
+         SVT_INFO("Level of Parallelism: %u\n", lp);
+@@ -2415,6 +2431,9 @@ EB_API EbErrorType svt_av1_enc_deinit(EbComponentType* svt_enc_component) {
+     svt_shutdown_process(handle->dlf_results_resource_ptr);
+     svt_shutdown_process(handle->cdef_results_resource_ptr);
+     svt_shutdown_process(handle->rest_results_resource_ptr);
++#ifdef METALAV1_ENABLE
++    metalav1_svt_shutdown();
++#endif
+ 
+     return EB_ErrorNone;
+ }

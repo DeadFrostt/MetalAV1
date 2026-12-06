@@ -1,0 +1,511 @@
+# MetalAV1 Benchmarks
+
+All numbers in this document were **actually executed and measured on Apple Silicon hardware** — no estimates or extrapolated projections.
+
+## Test Hardware & Environment
+
+| Property | Value |
+|---|---|
+| **SoC** | Apple M4 |
+| **CPU** | 10 cores (4 Performance + 6 Efficiency), ARMv9.2-A (`NEON`, `DotProd`, `I8MM`, `CRC32`, `SME`/`SME2`) |
+| **GPU** | Apple M4 10-core GPU, Metal 4, SIMD width = 32, 32 KiB max threadgroup memory |
+| **Memory** | 16 GiB LPDDR5X Unified Memory |
+| **OS / Kernel** | macOS 27.2.1 (Darwin 27.2.0, arm64) |
+| **Compiler** | Apple Clang 21.0.0 (`clang-2100.3.25.1`), Metal compiler `32023.918` (`-O3 -std=metal3.1`) |
+| **Upstream Base** | SVT-AV1 `v4.3.1` (`462771f8`, runtime ASM level: `up to neon_i8mm`) |
+
+---
+
+## Phase 0 — Upstream SVT-AV1 `v4.3.1` CPU Baseline
+
+Built with Apple Clang (`RelWithDebInfo`, `-DSVT_AV1_LTO=OFF`, full `neon_i8mm` + `neon_dotprod`).
+
+| Sequence | Resolution / Depth | Preset | CRF | Avg Speed (fps) | Wall (s) | User CPU (s) | Peak RSS |
+|---|---|---|---|---:|---:|---:|---:|
+| `synth_1080p_8bit` (120f) | 1920x1080 8-bit | 4 | 30 | 63.38 | 2.13 | 12.64 | 1.23 GiB |
+| `synth_1080p_8bit` (120f) | 1920x1080 8-bit | 6 | 30 | 106.38 | 1.14 | 8.00 | 0.97 GiB |
+| `synth_1080p_8bit` (120f) | 1920x1080 8-bit | 8 | 30 | 183.14 | 0.66 | 4.47 | 0.71 GiB |
+| `synth_1080p_8bit` (120f) | 1920x1080 8-bit | 10 | 30 | 374.09 | 0.33 | 2.14 | 0.68 GiB |
+| `synth_1080p_10bit` (120f) | 1920x1080 10-bit | 6 | 30 | 88.52 | 1.37 | 9.00 | 1.40 GiB |
+| `synth_4k_8bit` (60f) | 3840x2160 8-bit | 6 | 30 | 25.84 | 2.36 | 16.28 | 2.35 GiB |
+| `synth_4k_8bit` (60f) | 3840x2160 8-bit | 8 | 30 | 48.64 | 1.26 | 8.50 | 2.23 GiB |
+| `motion_1080p_8bit` (120f, mandelbrot+noise) | 1920x1080 8-bit | 2 | 30 | 13.33 | 9.02 | 69.29 | 1.28 GiB |
+| `motion_1080p_8bit` (120f, mandelbrot+noise) | 1920x1080 8-bit | 4 | 30 | 47.72 | 2.53 | 15.67 | 1.25 GiB |
+| `motion_1080p_8bit` (120f, mandelbrot+noise) | 1920x1080 8-bit | 6 | 30 | 90.14 | 1.34 | 9.33 | 0.97 GiB |
+| `motion_1080p_8bit` (120f, mandelbrot+noise) | 1920x1080 8-bit | 8 | 30 | 191.27 | 0.64 | 4.27 | 0.67 GiB |
+
+---
+
+## Phase 1 — CPU (ARM NEON + DotProd & Upstream SVT-AV1) vs. Metal Compute
+
+Measured via `./build/metalav1/bin/metalav1_bench --warmup 3 --iters 15`.
+All kernels verified **100% bit-exact** against Scalar, ARM NEON+DotProd, and upstream SVT-AV1 (`ctest`: 8/8 passing).
+
+- **NEON 1T**: Single-threaded ARMv8.2-A NEON + DotProd (`vabdq_u8` + `vdotq_u32` 4-way horizontal search).
+- **NEON MT**: Multi-threaded ARM NEON + DotProd across all **10 Apple M4 CPU cores** (persistent thread pool, zero spawn overhead).
+- **SVT-AV1 MT**: Upstream SVT-AV1 `v4.3.1` `svt_sad_loop_kernel_neon_dotprod` directly linked and run across all **10 CPU cores**.
+- **Metal Kernel**: Pure GPU hardware execution time (`GPUEndTime - GPUStartTime`).
+- **Metal Wall**: Full end-to-end wall-clock time including command encoding, submission, and synchronization.
+
+### 1.1 Main Kernel Results (Median ms, 15 iterations)
+
+| Workload | NEON 1T (ms) | NEON MT (ms) | SVT-AV1 MT (ms) | Metal Kernel (ms) | Metal Wall (ms) | p95 (ms) | Speedup vs NEON MT | Speedup vs SVT MT | Throughput (GPix/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Batch SAD 64K x 16x16 (8-bit) | 0.59 | 0.24 | — | 0.43 | 0.73 | 1.68 | **0.32x** | — | 22.8 |
+| Batch SAD 64K x 64x64 (8-bit) | 4.68 | 1.03 | — | 2.53 | 2.84 | 4.41 | **0.36x** | — | 94.5 |
+| Batch SAD 64K x 16x16 (10-bit) | 1.69 | 0.66 | — | 0.82 | 1.12 | 1.67 | **0.59x** | — | 14.9 |
+| Batch SSD 64K x 16x16 (10-bit) | 1.84 | 0.69 | — | 1.05 | 1.43 | 1.92 | **0.48x** | — | 11.7 |
+| ME 1080p 16x16 R=8 (8-bit) | 6.20 | 1.37 | 1.30 | 1.06 | 1.34 | 1.98 | **1.02x** | **0.97x** | 442.7 |
+| ME 1080p 16x16 R=16 (8-bit) | 23.26 | 5.07 | 4.65 | 3.25 | 3.54 | 4.24 | **1.43x** | **1.31x** | 633.2 |
+| ME 1080p 32x32 R=16 (8-bit) | 20.91 | 4.35 | 4.24 | 2.92 | 3.21 | 4.18 | **1.35x** | **1.32x** | **687.3** |
+| ME 1080p 64x64 R=16 (8-bit) | 22.04 | 4.19 | 4.02 | 4.13 | 4.41 | 5.69 | **0.95x** | **0.91x** | 485.8 |
+| ME 4K 16x16 R=16 (8-bit) | 147.95 | 24.86 | 18.83 | 13.14 | 13.46 | 15.73 | **1.85x** | **1.40x** | 671.1 |
+| ME 4K 64x64 R=16 (8-bit) | 95.45 | 17.28 | 16.75 | 17.23 | 17.55 | 19.15 | **0.98x** | **0.95x** | 503.2 |
+| **ME 1080p 16x16 R=16 (10-bit)** | 47.34 | 9.47 | — | 3.30 | **3.64** | 6.36 | **2.60x** | — | 616.3 |
+| **ME 4K 16x16 R=16 (10-bit)** | 192.42 | 35.75 | — | 13.35 | **13.67** | 16.67 | **2.61x** | — | 660.6 |
+| **SVT-SB64 85-Part 1080p R=16 (8-bit)** | 68.39 | 13.80 | — | 3.96 | **4.24** | 5.50 | **3.25x** | — | 504.8 |
+| **SVT-SB64 85-Part 4K R=16 (8-bit)** | 364.72 | 62.09 | — | 16.62 | **16.95** | 18.59 | **3.66x** | — | 521.2 |
+| HME 2-Lvl 1080p 16x16 R=32eq (8-bit) | 10.76 | 2.35 | — | 2.00 | 2.29 | 4.26 | **1.03x** | — | 317.4 |
+| HME 2-Lvl 4K 16x16 R=32eq (8-bit) | 55.38 | 11.03 | — | 7.99 | 8.26 | 9.12 | **1.33x** | — | 354.7 |
+| Async 4-Frame 1080p 16x16 R=16 (per-f) | — | 5.43 | 4.75 | 5.67 | **3.33** | 3.83 | **1.63x** | **1.43x** | 673.8 |
+
+### 1.2 Hybrid Concurrent CPU + GPU Split (60% Metal / 40% 10-Core NEON MT)
+
+| Workload | NEON MT (ms) | Metal Wall (ms) | Hybrid Wall (ms) | Hybrid vs NEON MT | Hybrid vs Metal | Effective Throughput |
+|---|---:|---:|---:|---:|---:|---:|
+| ME 1080p 16x16 R=16 (8-bit) | 5.07 | 3.54 | **2.16** | **2.35x** | 1.64x | **1,038 GPix/s** |
+| ME 4K 16x16 R=16 (8-bit) | 24.86 | 13.46 | **10.49** | **2.37x** | 1.28x | **861 GPix/s** |
+
+### 1.3 Kernel Optimization Progression on Apple M4 (`ME 4K 16x16 R=16 8-bit` / `SVT-SB64 4K R=16`)
+
+| Iteration | Optimization | 4K 16x16 R=16 Wall (GPix/s) | SVT-SB64 85-Part 4K Wall (vs NEON MT) |
+|---|---|---:|---:|
+| **v1** | Static 20 KiB TG memory + scalar byte `absdiff` | 48.66 ms (185.6 GPix/s) | 49.70 ms (1.23x) |
+| **v2** | Exact dynamic TG SRAM + 4-way horizontal `uchar4`/`ushort4` sliding window | 37.29 ms (242.2 GPix/s) | 32.53 ms (1.90x) |
+| **v3** | **Exact-integer IEEE-754 FP16 (`half4`) dual-issue ALU** (max 8 terms = 2,040 ≤ 2,048, folded to `float4`) | **13.46 ms (671.1 GPix/s)** | **16.95 ms (3.66x)** |
+
+---
+
+## Key Conclusions from Phase 1 Measurements
+
+1. **FP16 Exact-Integer ALU Breakthrough on Apple Silicon:** Apple M4 GPUs lack native 8-bit SIMD ALU ops (`uchar4` arithmetic scalarizes), but execute `half4` at dual-issue ~3.6 TFLOPS. Widening pixels once into `half` threadgroup SRAM and summing `<= 8` terms per `half4` lane (`max 8 * 255 = 2,040 <= 2,048`) before folding into `float4` delivers **3.6x higher GPU throughput** with **100% bit-exact integer equivalence**.
+2. **Phase 1 PoC Success Criteria Met:**
+   - **SVT-AV1 64x64 85-Partition Open-Loop ME:** **3.25x** (1080p) and **3.66x** (4K) wall-clock speedup over 10-core Apple M4 NEON!
+   - **10-bit Motion Estimation:** **2.60x–2.61x** wall-clock speedup over 10-core Apple M4 NEON (13–14x over 1T NEON)!
+   - **8-bit Full-Frame ME (16x16/32x32 R=16):** **1.31x–1.43x** faster than 10-core upstream SVT-AV1 `svt_sad_loop_kernel_neon_dotprod` on GPU alone (while freeing all 10 CPU cores for Mode Decision!), and **2.35x–2.37x** faster in concurrent Hybrid CPU+GPU mode (~1.04 TPix/s!).
+3. **Do NOT Offload Single-Pass SAD/SSD:** Isolated `Batch SAD` / `Batch SSD` (arithmetic intensity = 0.5 ops/byte) is **0.32x–0.59x** slower on Metal than 10-core CPU NEON because Apple M4's CPU L2/SLC cache serves single-pass streaming reads faster than GPU dispatch + DRAM traversal. GPU offload must focus strictly on **high data-reuse compute** (block matching, multi-partition ME, HME, TPL, restoration search).
+4. **Memory Pool Reuse Verified:** Steady-state execution hit **247 pool hits / 35 total allocations** (0 per-iteration allocations).
+
+---
+
+## Phase 2 & Phase 3 — End-to-End Integrated AV1 Encoder (`metalav1_enc`) on Apple M4
+
+Measured via `python3 scripts/bench_e2e.py --repeats 3` comparing `METALAV1_GPU=0` (stock CPU NEON+DotProd+I8MM) vs. `METALAV1_GPU=1` (asynchronous multi-frame Metal HME + 85-partition 64x64 open-loop ME with LRU unified-memory plane cache) on the **exact same binary** (`build/metalav1/bin/metalav1_enc`, Apple M4 10-core CPU / 10-core GPU).
+
+Every encoded `.ivf` bitstream was independently decoded with `ffmpeg -c:v libdav1d` (**7/7 PASS, 0 decode errors**).
+
+### 2.1 End-to-End Throughput, CPU Savings & Visual Quality (3-Run Median, CRF 30)
+
+| Workload | CPU FPS | GPU FPS | Wall Speedup | CPU User (s) | GPU User (s) | GPU Kern (ms/f) | ΔPSNR (dB) | ΔSSIM | ΔBitrate | `dav1d` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1080p Motion 8-bit P2 *(adaptive shrink)* | 13.13 | **13.75** | **1.05x** | 68.85 | **62.64** (-9.0%) | 9.67 | -0.016 | -0.00000 | +0.93% | PASS |
+| 1080p Motion 8-bit P2 *(full window)* | 13.21 | 13.00 | 0.98x | 68.74 | **64.77** (-5.8%) | 13.68 | -0.010 | +0.00000 | +0.55% | PASS |
+| 1080p Motion 8-bit P3 *(full window)* | 22.69 | 20.85 | 0.92x | 38.26 | 38.15 | 13.26 | **+0.034** | **+0.00005** | **-0.58%** | PASS |
+| 1080p Motion 8-bit P4 *(full window)* | 47.74 | 46.27 | 0.97x | 16.69 | **15.02** (-10.0%) | 10.81 | +0.003 | +0.00001 | +0.87% | PASS |
+| 1080p Motion 8-bit P6 *(full window)* | 89.45 | 87.82 | 0.98x | 9.35 | **8.98** (-4.0%) | 2.84 | +0.058 | +0.00009 | +0.93% | PASS |
+| 1080p Synth 10-bit P6 *(full window)* | 82.89 | 80.24 | 0.97x | 8.95 | **8.77** (-2.0%) | 3.05 | +0.018 | -0.00001 | +3.86% | PASS |
+| 4K Synth 8-bit P4 *(full window)* | 16.85 | 13.47 | 0.80x | 24.76 | 24.53 | 36.88 | -0.020 | -0.00007 | +3.50% | PASS |
+| 4K Synth 8-bit P6 *(full window)* | 26.24 | 22.98 | 0.88x | 16.19 | 16.43 | 10.88 | -0.024 | -0.00009 | +6.04% | PASS |
+
+- **4-Point RD Curve BD-Rate (1080p Motion Preset 4, CRF 24 / 30 / 36 / 42):** **`+0.517%`** (PSNR-based).
+- **Plane Cache Hit Rate:** `70.1%–85.7%` (average upload overhead `0.18–0.26 ms` at 1080p, `0.82 ms` at 4K).
+- **Verified CPU Stage Profile (`sample` 1 ms, 1080p Motion Preset 2):**
+  - `svt_aom_motion_estimation_kernel` active CPU samples dropped from **7,353 (15.7%) -> 1,772 (4.2%)** (**-75.9% CPU ME eliminated**; remaining 4.2% is `TASK_TFME` temporal filtering ME + candidate packing).
+
+### 2.2 Honest Diagnosis: Why Phase 2+3 Alone Yields 0.80x–1.05x on Base M4 (and How Phase 4 Breaks Through)
+
+1. **Asymmetric Workload (CPU Early-Exit vs. GPU Uniform Search):** In Phase 1 (identical exhaustive search), Metal beat 10-core NEON by **3.66x**. Inside real SVT-AV1, CPU ME uses per-SB `me_8x8_cost_var` shrinking (cutting most SBs down to `8x3 = 24` candidates) and `pre-HME`, whereas our uniform GPU kernel still searched full `17x9`–`25x17` windows across all unpruned refs — saturating the 10-core base M4 GPU at 4K P4 (`36.88 ms/frame`).
+2. **Amdahl's Law Ceiling of Open-Loop ME Alone:** Even with `-75.9%` of ME CPU eliminated, open-loop ME is only `~12–15%` of total SVT-AV1 CPU time on Apple M4; `ModeDecision` (`75.7%`), `Restoration` (`10.4%`), `CDEF` (`4.7%`), and `TPL` (`3.2%–9.1%`) now account for **>94% of remaining CPU time**.
+3. **Synthetic High-Speed Motion (`testsrc2` +3.5%–6.0% bitrate):** SVT-AV1's CPU `pre-HME` catches fast >64 px/frame horizontal/vertical bar motion; adding GPU `pre-HME` + `me_8x8_cost_var` shrinking will close both the 4K GPU latency gap and the synthetic bitrate gap.
+4. **Clear Path to 1.5x–2.5x+ End-to-End:** Phase 4 must offload **TPL (`9%`) + Loop Restoration Wiener/SGR (`8–10%`) + CDEF (`3–5%`) + TFME (`~3%`)** onto the GPU alongside ME, AND feed GPU-computed **subpel/SATD/partition priors** into `ModeDecision` (`75.7%` of CPU).
+
+---
+
+## Phase 4.0 / 4.1 / 4.2 — Real Xiph 1080p Video, P/E QoS Scheduling, Chunked VOD & `VTMotionEstimationSession` Probe
+
+### 4.1 `VTMotionEstimationSession` (macOS 26+ Public API) Hardware Probe on Apple M4 (`tools/probe_vt_me.mm`)
+
+| Config | Output Buffer (`'2C0h'` fp16 MV) | Wall Time (ms/f) | Throughput | CPU (user+sys) | Shift Recovery |
+|---|---|---:|---:|---:|---|
+| 1080p 8-bit 16x16 fast | 120×68 (`__fp16` × 2) | **1.335 ms** | **748.9 fps** | 0.126 ms | `(+23,-17)` → `(+24,-16)` |
+| 1080p 8-bit 16x16 multipass | 120×68 (`__fp16` × 2) | **1.792 ms** | **558.1 fps** | 0.144 ms | `(+85,-40)` → `(+84,-40)` |
+| 1080p 10-bit 16x16 fast | 120×68 (`__fp16` × 2) | **1.464 ms** | **683.1 fps** | 0.145 ms | `(+23,-17)` → `(+24,-16)` |
+| 1080p 8-bit 4x4 fast | 480×272 (`__fp16` × 2) | 18.835 ms | 53.1 fps | 1.328 ms | `(+23,-17)` → `(+23,-17)` |
+| 4K 8-bit 16x16 fast | 240×135 (`__fp16` × 2) | **5.258 ms** | **190.2 fps** | 0.260 ms | `(+45,-30)` → `(+48,-32)` |
+| 4K 8-bit 16x16 multipass | 240×135 (`__fp16` × 2) | **6.792 ms** | **147.2 fps** | 0.224 ms | `(+85,-40)` → `(+84,-40)` |
+| 4K 8-bit 4x4 fast | Unsupported (`-12902`) | — | — | — | — |
+
+- **Native pure-luma input supported:** `kCVPixelFormatType_OneComponent8` (`L008`) & `L010` (zero chroma copy).
+- **Critical M4 Contention Finding (`METALAV1_VT_ME=1`):** When invoked concurrently alongside our Metal `svt_me_sb64_multip_u8` kernel on M4, `avg_gpu_kernel` inflated **4.4x** (`7.01 ms -> 31.07 ms` at 1080p), proving `VTMotionEstimationSession` contends for Apple M4's GPU compute pipeline rather than executing solely on an isolated ANE. Kept opt-in (`METALAV1_VT_ME=1`) while native Metal HME+ME remains the faster default (`62.8` vs `59.8 fps`, better PSNR & bitrate).
+
+### 4.2 Real 375-Frame Xiph 1080p (`pedestrian_area_1080p25.y4m`) — 3-Run Warm Median (CRF 30)
+
+| Preset | Upstream CPU (`GPU=0, QOS=0`) | MetalAV1 1× (`GPU=1, QOS=1`) | Speedup (1×) | CPU Time Saved | MetalAV1 VOD (`tools/metalav1_vod.py`) | Speedup (VOD) | ΔPSNR (1×) | ΔBitrate (1×) | `dav1d` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **P4** | 59.11 fps | **65.22 fps** | **1.10x** | **-16.0%** | **65.38 fps** (`3w×lp2`) | **1.11x** | **+0.012 dB** | +1.45% | PASS |
+| **P6** | 91.00 fps | 88.97 fps | 0.98x | **-10.2%** | **92.27 fps** (`4w×lp2`) | **1.01x** | **+0.007 dB** | +0.31% | PASS |
+
+- **4-Point Real-Video RD Curve BD-Rate (1080p `pedestrian_area` P4, CRF 24 / 30 / 36 / 42):** **`+1.153%`**.
+
+---
+
+## Phase 4.2B — Post-Review Fixes (ThinLTO, Exact SVT ME Contract, Speed-vs-BD Frontier & M4 SME2 Wiener Benchmark)
+
+Following independent code reviews, we fixed ME contract parity (reading `svt_aom_sig_deriv_me` directly in `pd_process.c`, normalizing edge-SB `zz_sad`, guarding mixed HME-level pruning, expanding `CommandQueue` to 24 slots, fixing `--vt-me` default in `metalav1_vod.py`, and fixing disjoint BD-rate NaN handling), enabled Apple Clang **ThinLTO (`SVT_AV1_LTO=ON`) + `-mcpu=native`** on both CPU and MetalAV1 arms, and ran two critical empirical gates on real 375-frame Xiph 1080p (`pedestrian_area_1080p25.y4m`):
+
+### 4.3 Honest ThinLTO + Exact ME Contract Parity (Real 375f Xiph 1080p, 3-Run Median, CRF 30)
+
+| Preset | CPU ThinLTO FPS | MetalAV1 ThinLTO FPS | Wall Speedup | CPU Saved | GPU Kern (ms/f) | ΔPSNR | ΔBitrate | `dav1d` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **P4** | 57.66 | **61.93** | **1.07x** | **-15.6%** | 7.69 ms | +0.008 dB | +1.54% | PASS |
+| **P6** | 83.93 | **85.05** | **1.01x** | **-9.2%** | 3.07 ms | +0.003 dB | +0.12% | PASS |
+
+### 4.4 4-CRF Speed-vs-BD-Rate Frontier & Quality-Buying Oracle (Real 375f Xiph 1080p, CRF 24/30/36/42)
+
+| Config | 4-CRF Median FPS | Speed vs CPU P4 | PSNR BD-Rate vs CPU P4 |
+|---|---:|---:|---:|
+| CPU ThinLTO P2 | 12.86 fps | 0.23x | **-20.310%** |
+| CPU ThinLTO P4 *(anchor)* | 56.61 fps | 1.00x | +0.000% |
+| **MetalAV1 P4 (exact ME + QoS)** | **61.52 fps** | **1.09x** | **+0.737%** *(down from +1.153%!)* |
+| CPU ThinLTO P6 | 82.15 fps | 1.45x | +13.524% |
+| CPU ThinLTO P6 + `--enable-tf 2` *(Oracle)* | 82.11 fps | 1.45x | +15.989% *(worse on sharp natural video)* |
+
+### 4.5 Real Apple M4 SME2 (`SMOPA` int16→int32) Wiener `compute_stats` Microbenchmark (`tools/bench_sme2_wiener.c`)
+
+Compiled with `-mcpu=apple-m4` (confirmed `SME_I16I32=1`, `FEAT_SME_I16I64=1`, `SVL=64 B` on M4), verified **100% bit-exact** (`M_err=0, H_err=0` across all 2,450 64-bit outputs on a `256×256` RU, `win=7`):
+
+| Implementation (1 M4 P-Core, 256×256 RU, win=7) | Latency (ms/RU) | Speedup | Notes |
+|---|---:|---:|---|
+| Upstream SVT-AV1 `svt_av1_compute_stats_neon` | **0.2131 ms** | 1.00x | Exploits 2D shift-invariance (Toeplitz diagonals) |
+| MetalAV1 SME2 `svmopa_za32_s16_m` (49×49 Gram) | 1.2650 ms | **0.17x (5.9x slower)** | Dense 49-col packing + 25x redundant non-Toeplitz ops; **rejected** |
+
+---
+
+## Phase 4.5 — Fused Metal GPU Lookahead Brain (`gpu_lookahead_brain.metal`) on Two Real Xiph 1080p Clips
+
+Fused `svt_gpu_brain_u8` executes inside the exact same Metal command buffer immediately after 85-partition ME (~0.12 ms/frame at 1080p, 8 KiB/frame compact features: 64→32/32→16/16→8 split gains, MV spatial spread, luma variance, and Sobel directional edge anisotropy). Temporal-importance-weighted hooks protect `I_SLICE` and base layer `T0` completely while accelerating `PD_PASS_0` RDOQ, SB depth pruning, and NSQ pruning on coherent/leaf blocks.
+
+### 4.6 Calibrated Multi-Clip Results (Honest ThinLTO, Preset 4, 3-Run CRF 30 Median + 4-CRF BD-Rate)
+
+| Real 1080p Xiph Clip | Mode | CRF30 3-Run FPS | Wall Speedup | CPU Saved | PSNR BD-Rate | dB-SSIM BD-Rate | `dav1d` |
+|---|---|---:|---:|---:|---:|---:|---|
+| `pedestrian_area` (375f) | Stock CPU ThinLTO | 51.63 fps | 1.00x | — | +0.000% | +0.000% | PASS |
+| `pedestrian_area` (375f) | MetalAV1 ME-Only (`BRAIN=0`) | 51.08 fps | 0.99x | -12.5% | +0.730% | +0.951% | PASS |
+| `pedestrian_area` (375f) | **MetalAV1 GPU Brain Default (`0x07`)** | **58.83 fps** | **1.14x (+13.9%)** | **-17.4%** | **+1.261%** | **+1.427%** | **PASS** |
+| `pedestrian_area` (375f) | MetalAV1 GPU Brain Fast (`0x17`) | **60.17 fps** | **1.17x (+16.5%)** | **-17.9%** | +1.320% | +1.500% | PASS |
+| `park_joy` (250f, held-out) | Stock CPU ThinLTO | 39.43 fps | 1.00x | — | +0.000% | +0.000% | PASS |
+| `park_joy` (250f, held-out) | MetalAV1 ME-Only (`BRAIN=0`) | 42.63 fps | 1.08x | -16.5% | **+0.249%** | **+0.149%** | PASS |
+| `park_joy` (250f, held-out) | **MetalAV1 GPU Brain Default (`0x07`)** | **45.61 fps** | **1.16x (+15.7%)** | **-21.1%** | **+0.897%** | **+0.963%** | **PASS** |
+| `park_joy` (250f, held-out) | MetalAV1 GPU Brain Fast (`0x17`) | **46.07 fps** | **1.17x (+16.8%)** | **-21.8%** | +1.658% | +1.512% | PASS |
+
+- **Preset 2 CRF 30 (Brain L1):** `park_joy` hit **`1.17x` (`-17.5%` CPU)** and `pedestrian` hit **`1.08x` (`-8.3%` CPU)**, both `libdav1d` PASS.
+- **Pareto Efficiency:** On held-out `park_joy`, GPU Brain Default (`0x07`) trades **`+0.90%` BD-rate for `+15.7%` end-to-end speedup (`5.7%` BD-rate per 1.0x speed)** — **>5× more efficient on the speed-vs-quality frontier** than stepping SVT-AV1 presets (`P4 → P6`: `+13.5%` BD-rate for `+45%` speed = `30%` BD-rate per 1.0x).
+
+---
+
+## Phase 4.5B — Option 1: GPU Lookahead Brain V2 + 4K Adaptive `max-8×8-SAD` GPU ME + Apple Clang ThinLTO+PGO
+
+Upgrades verified on Apple M4:
+1. **4K Adaptive `max-8×8-SAD` GPU ME** (`svt_open_loop_me.metal`): evaluates all 64 8×8 blocks at the HME center and shrinks search windows ONLY when `max(8×8 SAD)` is low (eliminating the earlier `testsrc2` partial-SB trap). Cut 4K P4 GPU time **-34% (`36.88 → 24.29 ms`)** and cut 4K P6 bitrate delta from `+6.04%` → **`+0.95%`**.
+2. **GPU Brain V2** (`gpu_lookahead_brain.metal`): fused 4×4 Walsh-Hadamard SATD for full-pel Inter, 4-direction Half-Pel Inter (`subpel_gain_pct`), open-loop Intra `min(DC, H, V)`, and multi-ref dominance margin. Ablation confirmed **`bit5` (Subpel-SATD half-pel cap)** as the top V2 addition → new default `METALAV1_BRAIN_MASK=0x27` (`0x37` adds trial-RDOQ).
+3. **Apple Clang ThinLTO + PGO** (`scripts/build_pgo.sh`): trained across P2/P4/P6 on both CPU & GPU paths (`build/metalav1-pgo/bin/metalav1_enc`).
+
+### 4.7 Verified Multi-Clip + 4K Results (3-Run Warm Medians, CRF 30 + 4-CRF BD-Rate, All `libdav1d` PASS)
+
+| Clip | Config | FPS (3-Run Median) | vs LTO CPU | vs PGO CPU | CPU Saved | GPU ms | PSNR BD-Rate | dB-SSIM BD-Rate | `dav1d` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `park_joy` (250f, P4) | Stock CPU (ThinLTO) | 37.09 fps | 1.00x | — | — | 0.00 | +0.000% | +0.000% | PASS |
+| `park_joy` (250f, P4) | Stock CPU (ThinLTO+PGO) | 39.75 fps | 1.07x | 1.00x | -3.6% | 0.00 | +0.000% | +0.000% | PASS |
+| `park_joy` (250f, P4) | **MetalAV1 V2+PGO (`0x27`)** | **43.79 fps** | **1.18x** | **1.10x** | **-22.0%** | 7.37 | +1.192% | +1.252% | PASS |
+| `park_joy` (250f, P4) | **MetalAV1 V2+PGO Fast (`0x37`)** | **45.99 fps** | **1.24x** | **1.16x** | **-23.6%** | 7.31 | +1.970% | +1.848% | PASS |
+| `pedestrian` (375f, P4, interleaved) | Stock CPU (ThinLTO) | 51.68 fps | 1.00x | — | — | 0.00 | +0.000% | +0.000% | PASS |
+| `pedestrian` (375f, P4, interleaved) | Stock CPU (ThinLTO+PGO) | 51.79 fps | 1.00x | 1.00x | -0.6% | 0.00 | +0.000% | +0.000% | PASS |
+| `pedestrian` (375f, P4, interleaved) | **MetalAV1 V2+PGO (`0x27`)** | **56.54 fps** | **1.09x** | **1.09x** | **-17.7%** | 7.45 | +1.652% | +1.615% | PASS |
+| `pedestrian` (375f, P4, interleaved) | **MetalAV1 V2+PGO Fast (`0x37`)** | **57.91 fps** | **1.12x** | **1.12x** | **-17.6%** | 7.53 | +1.655% | +1.569% | PASS |
+| `synth_4k` (60f, P4) | LTO CPU / PGO CPU / **V2+PGO** | 16.61 / 16.88 / **16.37 fps** | **0.99x** *(was 0.80x)* | 0.97x | -11.8% | **24.29** *(was 36.88)* | — | — | PASS |
+| `synth_4k` (60f, P6) | LTO CPU / PGO CPU / **V2+PGO** | 25.89 / 25.81 / **24.43 fps** | **0.94x** *(was 0.88x)* | 0.95x | -2.5% | 10.82 | *(ΔBR +0.95%, was +6.04%)* | — | PASS |
+
+
+
+
+
+
+---
+
+## Phase 6.0 — Speed-vs-BD-Rate Frontier, Chunked VOD & GPU Reconstruction Core (2026-12-05)
+
+**Hardware / software:** Apple M4 (10-core CPU 4P+6E, 10-core GPU, 16 GB), macOS 27.2.1, Apple clang 21.0.0 (clang-2100.3.25.1), encoder `build/metalav1-pgo/bin/metalav1_enc` (ThinLTO + PGO; PGO trained on P2/P4/P6 only), commit: uncommitted working tree. Decode check: `dav1d` 1.x CLI + `ffmpeg` 9.1 libdav1d (Homebrew).
+
+**Method (`scripts/frontier.py`, `scripts/run_frontier_sweep.sh`):** 4 CRFs (24/30/36/42); fps = frames / wall clock from process start to bitstream on disk (includes startup and, for VOD, chunk concat); median over CRFs. Every bitstream decoded by standalone `dav1d` with an exact frame-count check (**all 112 encodes PASS**). BD-rate (cubic, PSNR-Y) vs SVT P4. Pareto = no other config is both faster and lower BD-rate.
+
+### 6.1 `park_joy` 1080p50, 250 frames (3 timing repeats per CRF)
+
+| Config | fps | Speed vs P4 | Cores busy | BD PSNR-Y | BD XPSNR-Y | Pareto |
+|---|---:|---:|---:|---:|---:|---|
+| SVT P2 | 9.55 | 0.24x | 8.2 | -13.59% | -13.40% | yes |
+| Chunked P4 (3 workers × lp4) | 37.76 | 0.95x | 8.5 | +1.21% | +2.06% | |
+| SVT P4 (anchor) | 39.70 | 1.00x | 7.9 | 0.00% | 0.00% | yes |
+| **MetalAV1 P4 (GPU ME + brain)** | **45.20** | **1.14x** | 7.3 | **+1.25%** | +1.67% | **yes** |
+| SVT P6 | 66.69 | 1.68x | 7.4 | +10.37% | +10.12% | yes |
+| MetalAV1 P8 | 101.54 | 2.56x | 6.9 | +15.96% | +13.88% | |
+| SVT P8 | 104.91 | 2.64x | 7.8 | +15.34% | +12.28% | yes |
+| Chunked P8 (4 × lp3) | 109.36 | 2.75x | 8.5 | +17.71% | +15.19% | yes |
+| Chunked P10 (4 × lp3) | 158.57 | 3.99x | 7.0 | +34.42% | +27.16% | |
+| SVT P10 | 187.92 | 4.73x | 7.3 | +33.08% | +24.44% | yes |
+| SVT P12 | 191.91 | 4.83x | 7.1 | +39.46% | +31.63% | yes |
+| Chunked P12 (2 × lp5) | 194.00 | 4.89x | 7.3 | +40.03% | +32.58% | yes |
+
+### 6.2 `pedestrian_area` 1080p25, 375 frames (1 timing repeat per CRF)
+
+| Config | fps | Speed vs P4 | Cores busy | BD PSNR-Y | Pareto |
+|---|---:|---:|---:|---:|---|
+| SVT P2 | 13.47 | 0.23x | 8.6 | -20.67% | yes |
+| SVT P4 (anchor) | 58.84 | 1.00x | 8.4 | 0.00% | yes |
+| Chunked P4 (3 × lp4) | 61.46 | 1.04x | 9.0 | +2.14% | |
+| **MetalAV1 P4** | **63.38** | **1.08x** | 7.8 | **+1.79%** | **yes** |
+| SVT P6 | 87.76 | 1.49x | 7.9 | +12.84% | yes |
+| SVT P8 | 125.24 | 2.13x | 5.4 | +42.17% | yes |
+| MetalAV1 P8 | 125.69 | 2.14x | 4.8 | +43.25% | yes |
+| SVT P10 | 196.01 | 3.33x | 4.6 | +104.28% | |
+| Chunked P8 (4 × lp3) | 198.67 | 3.38x | 8.2 | +44.96% | yes |
+| SVT P12 | 200.02 | 3.40x | 4.4 | +131.82% | |
+| **Chunked P10 (4 × lp3)** | **356.71** | **6.06x** | 7.8 | +111.73% | **yes** |
+| Chunked P12 (4 × lp3) | 377.45 | 6.42x | 7.7 | +143.07% | yes |
+
+**Takeaways:**
+- The existing GPU path is a real Pareto point at P4 (+8–14% speed for +1.25–1.8% BD-rate) but gives nothing at P8.
+- Single-process SVT-AV1 tops out at **~190–200 fps 1080p** (P10/P12). On `pedestrian` the fast presets use only **4.4–4.6 of 10 cores**; GOP-aligned chunking (`--align 64`) lifts P10 to **357 fps (1.82x)** and P8 to 199 fps (1.59x) at ~+3–7% BD-rate cost. On `park_joy` (8.5 cores already busy, 250 frames) chunking is neutral or negative.
+- P12 is rarely worth it over P10 (≤2% faster for +6–28% BD-rate).
+
+### 6.3 GPU reconstruction core: normative AV1 inverse transform + recon (`metalav1_bench_recon`)
+
+One 1920×1088 luma plane, `--iters 15 --warmup 3`, all outputs verified bit-exact vs SVT-AV1 NEON (8-bit = dav1d NEON inverse transform). CPU = SVT-AV1's shipped NEON kernels.
+
+| Bit depth | Tx mix | Blocks | NEON 1T (ms) | NEON 10T (ms) | Metal kernel (ms) | Metal wall (ms, p95) | Wall vs NEON 10T |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 8 | all 4x4 | 130,560 | 2.080 | 0.569 | 0.783 | 1.406 (5.583) | 0.40x |
+| 8 | all 8x8 | 32,640 | 0.924 | 0.310 | 0.457 | 1.030 (1.672) | 0.30x |
+| 8 | all 16x16 | 8,160 | 0.809 | 0.261 | 0.513 | 0.867 (1.866) | 0.30x |
+| 8 | all 32x32 | 2,040 | 0.869 | 0.279 | 0.503 | 0.847 (1.755) | 0.33x |
+| 8 | all 64x64 | 510 | 0.647 | 0.226 | 1.340 | 1.810 (2.603) | 0.12x |
+| 8 | mixed | 28,830 | 0.988 | 0.505 | 0.626 | 1.229 (2.842) | 0.41x |
+| 10 | mixed | 28,878 | 1.728 | 1.067 | 0.620 | 1.249 (1.888) | 0.85x |
+
+Verdict: bit-exact, but **not a standalone offload win** (see ROADMAP Rejected Approaches). Inverse transform is ~1 ms/frame on one NEON core; its GPU value is only as a stage inside a GPU-resident pipeline that never round-trips to the CPU.
+
+### 6.4 GPU reconstruction core after Phase 6.3 optimisations (same benchmark, `metalav1_bench_recon`)
+
+Changes: 32-bit butterflies, per-TxSize function-constant pipelines, padded threadgroup rows, coalesced coefficient staging. "B2B" = GPU dispatches issued back to back (steady state inside an encoder pipeline); "interleaved" timings in §6.3 were inflated by the GPU clocking down between CPU runs. All outputs bit-exact vs SVT NEON.
+
+| Bit depth | Tx mix | NEON 1T (ms) | NEON 10T (ms) | Metal B2B kernel / wall (ms) | B2B wall vs NEON 10T |
+|---|---|---:|---:|---:|---:|
+| 8 | all 4x4 | 1.986 | 0.500 | 0.418 / 0.758 | 0.66x |
+| 8 | all 8x8 | 0.859 | 0.282 | 0.265 / 0.501 | 0.56x |
+| 8 | all 16x16 | 0.727 | 0.254 | 0.248 / 0.470 | 0.54x |
+| 8 | all 32x32 | 0.778 | 0.261 | 0.294 / 0.518 | 0.50x |
+| 8 | all 64x64 | 0.608 | 0.215 | 0.479 / 0.740 | 0.29x |
+| 8 | mixed | 0.930 | 0.464 | 0.321 / 0.552 | 0.84x |
+| 10 | mixed | 1.233 | 0.788 | 0.341 / 0.589 | 1.34x |
+
+Dispatch floor (1 block): ~0.02 ms GPU, ~0.22 ms wall (commit + wait). Throughput: 4x4 ≈ 9.4 Gpix/s, 16x16 ≈ 9.8 Gpix/s, 64x64 ≈ 3.9 Gpix/s (4 Mpix batches, back to back).
+
+### 6.5 macOS input-path bottleneck: SvtAv1EncApp mmap reader (single process, 3 runs, CPU-only, CRF 36)
+
+`sample` profiling showed SvtAv1EncApp's main thread at 100% in `_platform_memmove` / `__mmap`: on macOS the app
+mmaps each plane of every frame and copies from the fresh mapping inside `svt_av1_enc_send_picture`, so
+first-touch page faults serialize the pipeline. `--allow-mmap-file 0` (buffered `fread`) produces
+**byte-identical bitstreams** (md5 equal at every point below). MetalAV1's build now defaults to buffered input
+on Apple (`#if METALAV1_ENABLE && __APPLE__` in `app_config.c`; `--allow-mmap-file 1` restores mmap).
+
+| Clip | Preset | mmap (upstream default) fps | buffered fps | Gain |
+|---|---|---:|---:|---:|
+| pedestrian 375f | P4 | 53.6 | 60.8 | 1.13x |
+| pedestrian 375f | P8 | 111.0 | 178.7 | 1.61x |
+| pedestrian 375f | P10 | 114 (47–158, unstable) | 418.5 | 2.6–3.7x |
+| pedestrian 375f | P12 | 179.3 | 442.5 | 2.47x |
+| park_joy 250f | P10 | 182.9 | 200.5 | 1.10x |
+| park_joy 250f | P12 | 196 (excl. 136 outlier) | 240.2 | 1.22x |
+
+This is a CLI/IO fix, not a GPU gain: it applies equally to upstream SVT-AV1 whenever `--allow-mmap-file 0` is
+passed, so every comparison from §6.6 on uses buffered input on **both** arms.
+
+### 6.6 Frontier v2: buffered input on every arm (`scripts/run_frontier_sweep_v2.sh`)
+
+Harness change: timed encodes run strictly one at a time; dav1d verification + PSNR/SSIM/XPSNR then run on 9
+parallel jobs (no timing). Whole two-clip sweep: ~15 min (was > 1 h). All 96 bitstreams dav1d PASS.
+
+**pedestrian ×3 loop (1125 frames, 1 timing run per CRF)**
+
+| Config | fps | vs P4 | Cores | BD PSNR-Y | Pareto |
+|---|---:|---:|---:|---:|---|
+| SVT P4 | 61.18 | 1.00x | 8.4 | 0.00% | yes |
+| **MetalAV1 P4** | **68.06** | **1.11x** | 7.7 | **+1.69%** | **yes** |
+| SVT P6 | 98.27 | 1.61x | 8.2 | +13.87% | yes |
+| MetalAV1 P6 | 102.94 | 1.68x | 7.5 | +15.69% | yes |
+| MetalAV1 P8 | 186.90 | 3.05x | 6.5 | +45.48% | |
+| SVT P8 | 202.35 | 3.31x | 7.8 | +44.46% | yes |
+| Chunked P10 (2×lp5) | 351.04 | 5.74x | 7.6 | +114.21% | |
+| MetalAV1 P10 (brain off) | 380.05 | 6.21x | 6.5 | +114.03% | |
+| SVT P10 | 396.60 | 6.48x | 7.8 | +113.61% | yes |
+| MetalAV1 P12 (brain off) | 403.24 | 6.59x | 6.4 | +148.26% | |
+| **SVT P12** | **427.18** | **6.98x** | 7.8 | +147.95% | yes |
+
+**park_joy (250 frames, 2 timing runs per CRF)**
+
+| Config | fps | vs P4 | Cores | BD PSNR-Y | Pareto |
+|---|---:|---:|---:|---:|---|
+| SVT P4 | 40.37 | 1.00x | 7.9 | 0.00% | yes |
+| **MetalAV1 P4** | **46.17** | **1.14x** | 7.2 | **+1.26%** | **yes** |
+| SVT P6 | 71.28 | 1.77x | 7.5 | +10.37% | yes |
+| MetalAV1 P6 | 74.26 | 1.84x | 7.0 | +11.27% | yes |
+| SVT P8 | 110.17 | 2.73x | 7.6 | +15.34% | yes |
+| MetalAV1 P8 | 111.87 | 2.77x | 6.8 | +15.96% | yes |
+| SVT P10 | 210.94 | 5.23x | 7.5 | +33.08% | yes |
+| SVT P12 | 225.46 | 5.59x | 7.3 | +39.46% | yes |
+
+Takeaways: with the IO stall gone, single-process CPU SVT reaches **427 fps (pedestrian) / 225 fps (park_joy) at
+1080p P12**; chunking no longer helps (cores already ~7.8/10 busy). The current Metal offload is a Pareto point at
+P4 (+11–14% fps, +1.3–1.7% BD) and roughly neutral at P6/P8; at P10/P12 it is 4–5% *slower* because the GPU ME
+stage (~1.65–1.8 ms/frame GPU, ~1.45–1.6 ms/frame CPU wait) sits on the critical path.
+
+### 6.7 Stage 1 (CPU tuning) and Stage 2 (GPU ME off the critical path) — 2026-12-05
+
+Interleaved A/B (`scripts/ab_encoders.py`, 600 frames of the ×3-loop clips, 3 runs, CRF 36). Note: a background
+browser was using ~1.5 cores during these runs, so run-to-run noise is ±5–10%; differences below that are not resolved.
+
+**Stage 1 — PGO retrained on P2–P12 (was P2–P6):** −2% to +1% across P4/P8/P10/P12 on both clips (byte-identical
+output). No gain. **Parallelism level / QoS:** `--lp 5`, `--lp 6`, per-stage QoS on/off at P8–P12: every variant within
+noise (−7% to +10%, inconsistent across clips). SVT's defaults (lp 4 on 10 cores) are already right for the M4.
+
+**Stage 2 — mini-GOP GPU pre-submission** (`pd_process.c` queues GPU ME for the whole mini-GOP before releasing pictures
+to ME threads; in-flight limit 24 → 64; brain hooks default OFF at enc_mode ≥ 10, fixed at encoder init):
+- Bit-exact with the previous late-submit GPU path at P10/P12 and deterministic across reruns (md5 equal).
+- P4 output changed: the old 24-slot limit silently forced timing-dependent CPU fallbacks with 32-frame mini-GOPs (old
+  P4 GPU output was not reproducible); now `fallbacks=0` and reruns are identical.
+- CPU wait for GPU results: ~1.5 → ~1.1 ms/frame at P10/P12.
+
+Frontier verification (`scripts/run_frontier_stage2.sh`, PGO build, buffered input, all 64 bitstreams dav1d PASS):
+
+| Clip | Preset | CPU SVT fps | MetalAV1 fps | GPU/CPU | BD PSNR-Y delta | CPU cores (CPU / GPU arm) |
+|---|---|---:|---:|---:|---:|---|
+| pedestrian ×3 | P4 | 65.34 | 65.45 | 1.00x | +1.95% | 8.5 / 7.5 |
+| pedestrian ×3 | P8 | 216.26 | 215.78 | 1.00x | +1.0% | 8.0 / 7.0 |
+| pedestrian ×3 | P10 | 433.80 | 425.10 | 0.98x | +0.4% | 8.2 / 6.9 |
+| pedestrian ×3 | P12 | 465.94 | 451.28 | 0.97x | +0.3% | 8.3 / 6.8 |
+| park_joy | P4 | 41.36 | 48.32 | **1.17x** | +1.53% | 8.0 / 7.0 |
+| park_joy | P8 | 112.03 | 113.47 | 1.01x | +0.6% | 7.7 / 6.9 |
+| park_joy | P10 | 217.70 | 209.81 | 0.96x | +0.0% | 7.7 / 6.5 |
+| park_joy | P12 | 234.07 | 225.90 | 0.97x | +0.03% | 7.4 / 6.2 |
+
+Diagnosis: with GPU ME the encoder uses 1.2–1.5 fewer CPU cores, but fps does not rise — the pipeline is latency-starved,
+not CPU-bound. GPU ME at P12 costs ~1.65–1.74 ms/frame (measured by stage skipping: ~0.31 ms submission floor, ~0.48 ms
+HME L0, ~0.31 ms HME L1, ~0.64 ms 85-partition SB64 search), and SVT keeps a bounded number of pictures in flight.
+Profiled with GPU on: svt-me 2.6 → 1.0 cores, svt-md 4.3 → 5.7 cores (MD absorbs the freed cores and is now the limit).
+
+### 6.8 Upper bound for "GPU decides, CPU encodes" mode decision (2026-12-05)
+
+Diagnostic-only switch `METALAV1_MD_ORACLE` (guarded in `enc_dec_process.c`, never set in production) makes SVT's mode
+decision as cheap as a perfect external decision could make it: bit0 strips optional MD search (NSQ, tx-type search, PME,
+compound, CfL / filter-intra / inter-intra, warp / OBMC); bit1 forces a fixed 64x64 partition (PD0 skipped); bit2 forbids
+blocks below 32x32. CPU path, 600 frames, 2 runs, CRF 36 (quality ignored: this is a speed ceiling only).
+
+| Clip | Preset | normal | tools off | ≥32x32 | both | fixed 64x64 | 64x64 + tools off |
+|---|---|---:|---:|---:|---:|---:|---:|
+| pedestrian ×3 | P8 | 192.0 | 1.09x | 1.08x | 1.15x | 1.28x | 1.27x |
+| pedestrian ×3 | P12 | 432.1 | 1.02x | 0.96x | 0.99x | 1.09x | **1.10x** |
+| park_joy ×3 | P8 | 109.2 | 1.10x | 1.11x | 1.19x | 1.54x | 1.54x |
+| park_joy ×3 | P12 | 243.4 | 0.99x | 1.02x | 1.01x | 1.30x | **1.32x** |
+
+Profile at P12 with the cheapest possible decision (fixed 64x64 + tools off): svt-md still ~3.8 cores — inter prediction
+(jnt/2d convolve), 64x64 forward transforms, quantize/inv-quantize, variance, distortion — i.e. the cost of predicting and
+encoding the chosen blocks, not of searching. svt-me 2.3–2.9 cores, svt-ec 0.55–1.36 cores.
+
+Conclusion: moving only the *decision* to the GPU caps at ~1.1–1.3x at P12 (before GPU ME). Reaching 900 fps requires
+the GPU to also *execute* the decision — prediction, forward transform, quantization, reconstruction — leaving the CPU
+with entropy coding, rate control and loop-filter application (GPU-resident encode pass, ROADMAP 6.6).
+
+### 6.9 GPU ME true throughput vs reported time (`metalav1_bench_svt_me`, 2026-12-05)
+
+New standalone benchmark drives the production GPU ME pipeline through its C bridge on synthetic 1080p frames with the
+request shapes SVT issues at P12 (traced via `METALAV1_ME_TRACE`), pre-submitting 16-frame mini-GOPs like `pd_process.c`.
+
+| Mode | Reported avg GPU time per CB | Actual throughput |
+|---|---:|---:|
+| back to back | 1.66 ms | **0.87 ms/frame (~1,150 fps capacity)** |
+| 2 ms idle gap between frames | 1.64 ms | 2.80 ms/frame (gap-dominated) |
+
+Per-stage (by skipping): 85-partition SB64 ~0.51 ms, HME L0 ~0.16 ms, HME L1 ~0.11 ms per frame of throughput. The
+per-CB GPUStart/End time overstates cost because queued command buffers overlap. Separately (`idle.mm` probe), the same
+1M-thread job takes 0.04 ms back to back but 0.125–0.185 ms after 1–5 ms of GPU idle (clock ramp-down).
+
+Conclusion: GPU ME throughput is not what limits MetalAV1 at P12 (~450 fps); kernel optimisation is deferred until the
+GPU-resident pipeline needs the budget. GOP depth probe at P12 (`--hierarchical-levels 5` vs default): +4–7% on both CPU
+and GPU arms — the reference dependency chain contributes but is not a hard wall.
+
+### 6.10 Stage 3a: GPU intra partition decision injected into SVT (all-intra, P8, 60 frames, 2026-12-05)
+
+`METALAV1_GPU_INTRA_PART=1`: `gpu_intra_part.metal` scores 5 intra modes (DC/V/H/SMOOTH/PAETH, source neighbours,
+AV1 availability rules) for all 85 square blocks per SB with 8x8 Hadamard SATD; `enc_dec_process.c` picks the
+partition bottom-up (J = SATD + lambda * bits, lambda = k * dc_q(qindex)), clamps it to PD1's allowed square-size
+range and writes it into PD0's partition tree (pred-part-only, no NSQ). All bitstreams dav1d PASS, recon == dav1d.
+
+| k (`METALAV1_GPU_PART_LAMBDA`) | pedestrian: speed / BD PSNR-Y | park_joy: speed / BD PSNR-Y |
+|---|---|---|
+| SVT PD0 (anchor) | 1.00x / 0% | 1.00x / 0% |
+| 0 | 0.52x / +24.4% | 0.64x / +6.5% |
+| 0.06 | 0.72x / +10.5% | 0.81x / +5.0% |
+| 0.12 | 0.83x / +7.8% | 0.92x / +6.2% |
+| 0.25 | 0.93x / +7.6% | 1.07x / +16.3% |
+| 0.5 | 0.95x / +11.4% | 1.21x / +40.1% |
+| 1 / 2 / 4 | ~1.0x / +17–21% | ~1.3x / +68–102% |
+
+Findings: (1) the injection path is correct — needed two fixes found by dav1d: the GPU tree must stay inside PD1's
+per-SB allowed square-size range (else regions get no tested block), and slots holding GPU buffers must be released
+before the memory manager at shutdown; (2) this first open-loop decision model is 5–8% worse than SVT PD0 at its best
+lambda and not faster (PD0 still runs; extra splits add PD1 work). Decision quality is the gating problem for Stage 3.
+
+---
+
+## Phase 7 — Best Speed at Equal Quality
+
+### 7.1 Equal-quality baseline (`scripts/run_frontier_p7.sh`, 2026-12-05)
+
+Equal-quality speedup = MetalAV1 fps / SVT fps interpolated (log-fps, piecewise linear in BD PSNR-Y) along SVT P2–P8 at
+the same BD-rate. Same binary both arms, buffered input, 4 CRFs, all bitstreams dav1d PASS.
+
+| MetalAV1 (GPU ME) | park_joy fps / BD / equal-quality speedup | pedestrian fps / BD / equal-quality speedup |
+|---|---|---|
+| P3 | 21.07 / −4.19% / 0.844x | 27.22 / −11.62% / 0.993x |
+| P4 | 46.14 / +1.53% / 0.920x | 68.78 / +1.90% / 1.039x |
+| P5 | 55.80 / +2.90% / 1.026x | 85.17 / +9.56% / 0.988x |
+| P6 | 68.74 / +11.53% / 0.932x | 104.03 / +14.85% / 1.038x |
+| P7 | 86.55 / +14.51% / 0.942x | 137.00 / +31.48% / 1.000x |
+
+Conclusion: today's GPU path is ~1.0x at equal quality (±5%): its fps gain is matched by its BD-rate cost.
+
+P4 CPU profile (share of busy CPU): mode decision ~58–63%, **motion estimation ~26–27%** (HME `svt_sad_loop_kernel`
+~1.9 cores), TPL + loop restoration + CDEF ~8–10%.
+
+### 7.2 GPU ME vs SVT CPU ME divergence (`METALAV1_ME_VERIFY=1`, P4, 64 frames)
+
+Verify mode runs CPU ME after the GPU result on every SB, keeps the CPU result, and counts differences.
+
+| Differs | pedestrian | park_joy |
+|---|---:|---:|
+| HME search centre (per ref) | 43.4% | 53.9% |
+| do_ref (ref pruning) | 3.2% | 2.9% |
+| MV 64x64 / 32x32 / 16x16 / 8x8 | 27% / 41% / 45% / 50% | 23% / 26% / 29% / 32% |
+
+The GPU ME is a different search, not a port of SVT's, which explains its +1.5–2% BD-rate cost. Making it bit-exact
+removes that cost; with ME at ~26% of P4 CPU, an exact offload has a ~1.37x equal-quality ceiling at P4.
+

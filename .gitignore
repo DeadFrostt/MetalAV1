@@ -1,0 +1,44 @@
+# Build artifacts
+build/
+cmake-build-*/
+*.metallib
+*.air
+*.o
+*.a
+*.dylib
+*.dSYM/
+
+# Upstream SVT-AV1 in-tree build outputs (if any)
+third_party/SVT-AV1/Bin/
+third_party/SVT-AV1/Build/
+
+# Benchmark media, encoded outputs, and profiling traces
+*.yuv
+*.y4m
+*.ivf
+*.mp4
+*.mkv
+*.trace
+benchmarks/results/*.json
+benchmarks/results/*.csv
+benchmarks/media/
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.vscode/
+.idea/
+
+# Local-only notes (kept out of the public repo)
+AGENTS.md
+CLAUDE.md
+docs/RESEARCH.md
+.local/
+
+# Verification captures and benchmark scratch
+build/capture/
+*.bin
+*.profraw
+*.profdata
