@@ -112,7 +112,19 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
   Remaining: HME L1 and the integer full-pel search (data-dependent windows — needs a second GPU pass or
   CPU-side prediction), TF (MCTF) ME and the dg-detector's L0 search through the same lookup, enumeration off the PD
   thread (unlocks P6+), kernel register blocking (est. ~2x: rows reused across vertical positions).
-- [ ] 7.3 Exact (quality-neutral) GPU offload of TPL / loop-restoration stats / CDEF search (~8–10% of P4 CPU) → toward ~1.5x.
+- [~] 7.3 Exact (quality-neutral) GPU offload of TPL / loop-restoration stats / CDEF search. Re-profiled with exact HME
+  on (BENCHMARKS §7.4): these stages are now only 8.3% of busy CPU at P4 (CDEF 3.7%, LR 2.6%, TPL 2.0%), mode
+  decision is 75.6%.
+  - CDEF search done as an **opt-in** (`METALAV1_CDEF_EXACT=1`; `src/metal/svt_cdef_search.metal`,
+    `src/backend/svt_exact_cdef.mm`): the DLF kernel submits the frame once its recon is final; the GPU reproduces
+    `cdef_find_dir` + the 8-bit (bounded) filter + `compute_cdef_dist` exactly (incl. SVT's int32 wrap in the
+    direction costs); encodes are byte-identical at P2/P4/P6/P10. Not a default: 0.95–0.97x end to end (Rejected
+    Approaches).
+  - Loop-restoration search: not started — it sits on the same reference-frame critical path as CDEF, so the same
+    latency problem applies.
+  - TPL: lookahead (off the critical path, like ME) but ≤ 2% of CPU at P4; low priority.
+  - Biggest CPU lever now: mode decision. Single hottest leaf is `svt_aom_quantize_inv_quantize` (18.3% of busy CPU
+    at P4, top-of-stack) — worth an exact NEON/algorithmic pass before more GPU offload.
 
 ## Phase 6 — "Fastest AV1 on Apple Silicon": Frontier Measurement + GPU-Resident Fast Lane [PAUSED 2026-12-05]
 
@@ -146,7 +158,7 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
 0. **Single-process SVT-AV1 fast-preset ceiling (~190–200 fps 1080p on M4):** at P10/P12 only 4.4–7.3 of 10 cores are busy (content dependent); GOP-aligned multi-instance chunking recovers up to 1.82x on long low-motion clips.
 1. **Metal Command Buffer Latency (~40–150 µs):** Rules out per-block or per-SB synchronous GPU calls; requires frame-level or multi-frame batching.
 2. **Strong ARM NEON + DotProd Baseline:** Apple M4's 4 P-cores + 6 E-cores with `udot` achieve very high single-frame SAD throughput; GPU advantage scales strongly with search area size (`R >= 8`), multi-reference batching, 4K resolution, and 10-bit pixel depth (where NEON lacks `udot`).
-3. **Mode Decision Dominance (62–69%):** Pure open-loop ME offload alone cannot hit 2–3x end-to-end speedup; Phase 3–4 multi-stage offload + MD guidance is essential.
+3. **Mode Decision Dominance (62–69%; 75.6% of busy CPU at P4 once exact HME is on, 2026-12-06):** Pure open-loop ME offload alone cannot hit 2–3x end-to-end speedup; Phase 3–4 multi-stage offload + MD guidance is essential.
 4. **Toolchain Pitfall on macOS:** If Nix/Homebrew GCC appears ahead of `/usr/bin/clang` on `PATH`, CMake picks GCC, which cannot compile Objective-C++ Metal frameworks (`-fobjc-arc`, `<Metal/Metal.h>`). Always configure MetalAV1 with `/usr/bin/clang` and `/usr/bin/clang++`.
 
 ---
@@ -156,6 +168,14 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
 - **Blocking on GPU results in exact offloads:** ME threads waiting for a mini-GOP's GPU batch serialized SVT's
   parallel ME burst (32 pictures queued at once): 3.6 s of waits per 375 frames, no speedup. Fixed by letting the CPU
   compute any result the GPU has not finished — safe only because the GPU result is bit-identical (2026-12-06).
+- **Exact GPU CDEF strength search as a default (2026-12-06):** bit-identical (verify mode: 12,887 filter blocks, 0
+  mismatches; encodes identical at P2–P10) but 0.95–0.97x end to end at P4/P6 (BENCHMARKS §7.4). Root cause: the search
+  runs between deblocking and the reference frame becoming final, so it is on the critical path of every frame that
+  references it. SVT's CPU search is spread over the CDEF segment threads (~0.7 ms latency per frame); the GPU round
+  trip is 1.2 ms at best and 2–5 ms inside the encoder (shared GPU, low clocks between bursts). A non-blocking variant
+  never had results in time. Kept opt-in (`METALAV1_CDEF_EXACT=1`) as a verified building block. Lesson: offload
+  lookahead-side work (ME, TF, TPL) or work that overlaps the encode, not the post-MD filter chain
+  (deblock → CDEF → restoration), unless the reference chain is restructured.
 - **Large threadgroup tiles for the HME SAD kernel:** 12–20 KB staged tiles ran 2–3x slower than 6–8 KB (one
   threadgroup per GPU core); kept 6 KB tiles with column strips for wide windows.
 

@@ -527,3 +527,21 @@ input on both arms. `scripts/ab_encoders.py`, interleaved runs, CRF 30 (P4: full
 Equal-quality speedup = fps speedup (BD-rate change is exactly 0). Default: on at P≤5. Per-frame GPU work at P4
 (pedestrian): 0.83 G absolute differences in ~10k window searches, 4.1 ms GPU time sustained (~200 G/s); the user CPU
 time of a P4 encode drops ~5.5%. Run-to-run noise on this machine is ±5%, hence interleaved medians.
+
+### 7.4 Exact GPU CDEF strength search: bit-identical, but slower end to end (opt-in only)
+
+Same machine and toolchain as §7.3. `scripts/ab_encoders.py`, 300 frames, 5 interleaved runs, CRF 30, `loop3_*`
+clips. Both arms have exact GPU HME at its default; the only difference is `METALAV1_CDEF_EXACT`.
+
+| Clip | Preset | CDEF search on CPU | CDEF search on GPU | Ratio | Bitstream |
+|---|---|---:|---:|---:|---|
+| pedestrian | P4 | 61.5 | 59.6 | 0.97x | identical (md5 52bd494b) |
+| park_joy | P4 | 43.7 | 42.2 | 0.97x | identical (md5 44a39b24) |
+| park_joy | P6 | 65.5 | 62.1 | 0.95x | identical (md5 8303504b) |
+
+Where the time goes (P4 `sample` profile, 15 s, exact HME on): mode decision 75.6% of busy CPU, open-loop ME 10.0%,
+entropy coding 4.7%, CDEF 3.7% (search ~3.2%), loop restoration 2.6% (search ~2.4%), TPL 2.0%. The GPU kernel
+(`metalav1_cdef_exact` bench, 1080p, every unit active, P4's six strengths) takes 2.5 ms/frame back to back; inside
+the encoder a frame's search takes 2.0–4.9 ms of GPU time (shared with the HME batches, and the GPU clocks down
+between bursts), and CDEF threads waited 3–5 ms per frame. Without waiting (`METALAV1_CDEF_WAIT=0`, CPU search when
+the GPU is behind) the GPU result was never ready in time: 0 of 13,303 filter blocks.
