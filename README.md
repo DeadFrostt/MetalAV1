@@ -1,5 +1,3 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # MetalAV1
 
 **An open-source AV1 encoder for Apple Silicon that uses the GPU (Metal) alongside the CPU (NEON) — built on SVT-AV1.**
