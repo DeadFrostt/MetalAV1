@@ -11,6 +11,7 @@
 #include "metalav1/command_queue.h"
 #include "metalav1/memory_manager.h"
 #include "metalav1/svt_me_bridge.h"
+#include "metalav1/svt_hme_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -256,12 +257,16 @@ public:
         ensure_initialized();
         // Fast presets: brain off by default (measured 3-5% slower at P10/P12); env always wins.
         preset_brain_off_.store(!brain_env_set_ && enc_mode >= 10, std::memory_order_release);
+        metalav1_hme_configure(enc_mode);
     }
 
     int brain_level() {
         ensure_initialized();
         if (!enabled_.load(std::memory_order_acquire) || pso_brain_ == nil) return 0;
         if (preset_brain_off_.load(std::memory_order_acquire)) return 0;
+        // The brain changes encoder decisions; by default it only runs alongside the approximate ME
+        // (METALAV1_ME_EXACT=0), so default encodes stay identical to CPU-only SVT-AV1.
+        if (!brain_env_set_ && !approx_me_) return 0;
         return brain_level_.load(std::memory_order_acquire);
     }
 
@@ -332,7 +337,9 @@ public:
 
     int submit_frame_async(const MetalAv1FrameMeRequest* req) {
         ensure_initialized();
-        if (!enabled_.load(std::memory_order_acquire) || !req || req->num_refs == 0) {
+        // The approximate GPU ME (a different search from SVT-AV1's, which costs BD-rate) only runs
+        // when explicitly requested with METALAV1_ME_EXACT=0.
+        if (!approx_me_ || !enabled_.load(std::memory_order_acquire) || !req || req->num_refs == 0) {
             return 0;
         }
 
@@ -917,6 +924,9 @@ private:
                 return;
             }
 
+            if (const char* env_ex = std::getenv("METALAV1_ME_EXACT")) {
+                approx_me_ = std::atoi(env_ex) == 0;
+            }
             if (const char* env_br = std::getenv("METALAV1_BRAIN")) {
                 brain_env_set_ = true;
                 brain_level_.store(std::max(0, std::atoi(env_br)), std::memory_order_release);
@@ -1215,6 +1225,7 @@ private:
     std::atomic<bool>                                    enabled_{false};
     std::atomic<bool>                                    vt_me_enabled_{false};
     std::atomic<int>                                     brain_level_{0};
+    bool                                                 approx_me_ = false;  // METALAV1_ME_EXACT=0
     std::atomic<uint32_t>                                brain_mask_{0x27u};
     id<MTLDevice>                                        device_    = nil;
     id<MTLLibrary>                                       library_   = nil;

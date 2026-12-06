@@ -10,9 +10,10 @@ unified memory next to the CPU encoder.
 **The goal:** be the fastest AV1 encoder on a Mac *at equal quality* — e.g. SVT-AV1 preset 4 quality at ~1.5x its speed.
 Speed is only counted if quality holds, measured as BD-rate against SVT-AV1's own speed/quality curve.
 
-> **Status: early, experimental, honest.** It encodes valid AV1 today (every output is checked with `dav1d`), but at
-> equal quality it is currently about as fast as stock SVT-AV1. The path to real gains is mapped below and in
-> [docs/ROADMAP.md](docs/ROADMAP.md). Contributions are very welcome.
+> **Status: early, experimental, honest.** It encodes valid AV1 today (every output is checked with `dav1d`). The first
+> exact GPU offload — SVT-AV1's coarse motion search — gives **1.04–1.11x at preset 4 with bitstreams byte-identical
+> to stock SVT-AV1**. The path to larger gains is mapped below and in [docs/ROADMAP.md](docs/ROADMAP.md).
+> Contributions are very welcome.
 
 ---
 
@@ -20,9 +21,8 @@ Speed is only counted if quality holds, measured as BD-rate against SVT-AV1's ow
 
 | Area | Result |
 |---|---|
-| GPU motion search at preset 4 | **1.11–1.17x** fps, but +1.3–2% BD-rate → **~1.0x at equal quality** |
-| Equal-quality speedup vs SVT P2–P8 curve | 0.84x–1.04x across presets (i.e. not ahead yet) |
-| Why | GPU ME is a different search from SVT's (MVs differ on 23–50% of blocks) — making it bit-exact is the next milestone |
+| **Exact GPU coarse motion search (default, P≤5)** | **P4 1.04–1.11x, P2 1.05x, bitstream byte-identical to CPU-only SVT-AV1** (0.00% BD-rate change) |
+| Legacy approximate GPU ME (`METALAV1_ME_EXACT=0`) | P4 1.11–1.17x fps but +1.3–2% BD-rate → ~1.0x at equal quality (a different search from SVT's) |
 | GPU inverse transform + reconstruction | Bit-exact vs SVT-AV1 C and dav1d NEON, all 19 transform sizes, 8/10-bit |
 | GPU intra prediction (all 13 modes, edge filter/upsample) | Bit-exact vs SVT-AV1 C and NEON |
 | Real-data decoder match | 860k+ operations captured from real encodes replayed on the GPU: **0 mismatches**; SVT recon == dav1d output |
@@ -36,8 +36,9 @@ Full measurements, methodology and rejected ideas: [docs/BENCHMARKS.md](docs/BEN
                Apple Silicon unified memory (no copies between CPU and GPU)
  ┌──────────────────────────────┐        ┌───────────────────────────────────────┐
  │ CPU (NEON / DotProd / I8MM)  │        │ GPU (Metal compute)                   │
- │ SVT-AV1 v4.3.1 + MetalAV1    │◀──────▶│ open-loop motion estimation (HME+ME)  │
- │ hooks: mode decision, rate   │        │ intra / reconstruction kernels        │
+ │ SVT-AV1 v4.3.1 + MetalAV1    │◀──────▶│ exact HME window searches (pre-HME,   │
+ │ hooks: SVT's ME control flow │        │ level 0), bit-identical to SVT        │
+ │ mode decision, rate          │        │ intra / reconstruction kernels        │
  │ control, entropy coding,     │        │ (bit-exact, verified vs dav1d)        │
  │ loop filters, bitstream      │        │ lookahead analysis                    │
  └──────────────────────────────┘        └───────────────────────────────────────┘
@@ -80,14 +81,18 @@ ffmpeg -i input.mp4 -map 0:v:0 -pix_fmt yuv420p -f yuv4mpegpipe -strict -1 - \
 ffmpeg -i video.ivf -i input.mp4 -map 0:v -map 1:a -c copy output.mkv
 ```
 
-Useful environment switches: `METALAV1_GPU=0|1`, `METALAV1_STATS=1` (GPU timing summary), `METALAV1_BRAIN=0|1`
-(GPU lookahead hints), `METALAV1_ME_VERIFY=1` (diagnostic: compare GPU vs CPU motion search, keeps CPU result).
+Useful environment switches: `METALAV1_GPU=0|1`, `METALAV1_STATS=1` (GPU timing summary), `METALAV1_ME_EXACT`
+(unset: exact GPU HME at presets ≤ 5; `1`: at every preset; `0`: legacy approximate GPU ME + lookahead hints, which
+change the bitstream), `METALAV1_HME_VERIFY=1` (diagnostic: recompute every GPU window search on the CPU and count
+mismatches), `METALAV1_CDEF_EXACT=1` (opt-in exact GPU CDEF strength search: identical output, currently slower —
+see the roadmap), `METALAV1_ME_VERIFY=1` (diagnostic for the legacy approximate ME).
 
 ## Verifying and benchmarking
 
 | What | Command |
 |---|---|
 | Unit + bit-exactness tests | `ctest --test-dir build/metalav1 --output-on-failure` |
+| Exact GPU ME == CPU-only encode (needs test clips) | `scripts/verify_exact_me.sh` |
 | Real-data decoder match (needs test clips + dav1d) | `scripts/verify_decoder_match.sh` |
 | Speed vs BD-rate frontier, equal-quality speedup | `python3 scripts/frontier.py --help` (`scripts/run_frontier_p7.sh` for the standard sweep) |
 | Interleaved A/B of encoder variants | `python3 scripts/ab_encoders.py --help` |
@@ -99,8 +104,9 @@ and never claim speed bought with quality.
 
 ## Roadmap (next few months)
 
-1. **Bit-exact GPU motion search** — port SVT-AV1's open-loop ME to Metal exactly (0% MV mismatch) so the GPU speedup
-   at P3–P6 costs no quality.
+1. **Bit-exact GPU motion search** — part 1 (pre-HME + HME level 0) is done and byte-identical; next: HME level 1, the
+   integer full-pel search, temporal-filter ME, and moving job enumeration off the serial picture-decision thread so
+   it also pays at P6+.
 2. **More exact offloads** — TPL lookahead, loop-restoration statistics and CDEF search on the GPU (~8–10% of P4 CPU).
 3. **Target:** P4-level quality at ~1.5x SVT P4 speed on a base M4; more on M4 Pro/Max.
 4. **Longer term research** — GPU-resident encode pass (decision + prediction + transform + reconstruction on GPU,
