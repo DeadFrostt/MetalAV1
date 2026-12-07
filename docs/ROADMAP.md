@@ -94,6 +94,21 @@ Goal: on base M4, beat SVT-AV1's speed/BD-rate frontier — target P4-level BD-r
 BD-rate. Rationale: Phase 6 measurements show GPU offload into SVT caps at ~1.1–1.3x at fast presets and a full
 GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at slow/medium presets.
 
+**Milestone status (issue #4, 2026-12-07)** — target: P4-level BD-rate at ~1.5x SVT P4 fps on a base M4.
+
+| Item | State | Measured / expected |
+|---|---|---|
+| Bit-exact GPU ME (7.2b) | pre-HME + HME L0 on GPU (measured 1.04–1.11x at P4); HME L1 stage 2 and off-thread enumeration implemented, verified byte-exact in the host emulator, **not yet measured on Apple Silicon**; integer full-pel search not started | ME was ~26% of P4 CPU → ≤ ~1.35x if all of it left the CPU |
+| Exact TPL / LR / CDEF offload (7.3) | CDEF exact but slower (critical path, opt-in); LR not started (same critical-path problem); TPL not started (closed-loop over TPL's own recon, ~700 lines of SVT logic, ≤ 2% of P4 CPU) | together ≤ ~8% of P4 CPU → ≤ ~1.09x |
+| Re-measure frontier, publish | tooling ready: `scripts/bench_chip.sh` (A/B of every exact path, md5-checked) and `scripts/run_frontier_p7.sh` | — |
+
+Both ceilings multiply to well under 1.5x: with exact HME on, mode decision is 75.6% of busy P4 CPU (BENCHMARKS
+§7.4). 1.5x at equal quality therefore needs mode-decision CPU time to drop as well — the profile's single hottest
+leaf is `svt_aom_quantize_inv_quantize` (18.3%), an exact (bitstream-neutral) CPU target — or a different quality
+trade (e.g. a faster preset whose BD-rate loss is bought back elsewhere), which the frontier metric already scores.
+Next measurements, in order: `scripts/bench_chip.sh` on the M4 (does stage 2 arrive before ME reaches the blocks;
+does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
+
 - [x] 7.1 Equal-quality speedup metric in `scripts/frontier.py` + baseline map (BENCHMARKS §7.1): MetalAV1 is ~1.0x (0.84–1.04x) at equal quality today.
 - [x] 7.2a ME divergence measured (`METALAV1_ME_VERIFY`, BENCHMARKS §7.2): GPU MVs differ from SVT on 23–50% of partitions; HME centres on 43–54% of refs.
 - [~] 7.2b **Bit-exact GPU port of SVT's open-loop ME.** Part 1 done (2026-12-06): **exact GPU pre-HME + HME level 0**
@@ -140,7 +155,11 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
     Approaches).
   - Loop-restoration search: not started — it sits on the same reference-frame critical path as CDEF, so the same
     latency problem applies.
-  - TPL: lookahead (off the critical path, like ME) but ≤ 2% of CPU at P4; low priority.
+  - TPL: lookahead (off the critical path, like ME) but ≤ 2% of CPU at P4; low priority. Assessed 2026-12-07:
+    `tpl_mc_flow_dispenser_sb_generic()` is closed-loop (intra/inter prediction from TPL's own reconstructed
+    references, forward transform, quantisation, recon and rate estimation per 16x16), so an exact offload is a GPU
+    port of all of that, for ≤ 2% — not worth it before ME and mode decision. What TPL does reuse is the open-loop ME
+    results, so exact GPU ME already speeds the inputs it needs.
   - Biggest CPU lever now: mode decision. Single hottest leaf is `svt_aom_quantize_inv_quantize` (18.3% of busy CPU
     at P4, top-of-stack) — worth an exact NEON/algorithmic pass before more GPU offload.
 
