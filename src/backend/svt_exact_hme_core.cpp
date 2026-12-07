@@ -86,12 +86,23 @@ struct Frame {
     // Set once the planner has finished (or will never run). Only METALAV1_HME_WAIT=1 looks at it.
     std::atomic<bool> plan_settled{false};
 
+    // Deferred stage 1 (metalav1_hme_submit_deferred): the enumeration itself runs on the worker
+    // thread, under plan_mtx like the planner.
+    MetalAv1HmeEnumFn   defer_fn   = nullptr;
+    MetalAv1HmePlanFree defer_free = nullptr;
+    std::atomic<void*>  defer_ctx{nullptr};
+
     void free_plan() {
         void* ctx = plan_ctx.exchange(nullptr);
         if (ctx && plan_free) plan_free(ctx);
     }
-    // Frees the planner context without running it (cancelled, failed, refused).
+    void free_defer() {
+        void* ctx = defer_ctx.exchange(nullptr);
+        if (ctx && defer_free) defer_free(ctx);
+    }
+    // Frees the planner (and a pending enumeration) without running them (cancelled, failed, refused).
     void drop_plan() {
+        free_defer();
         free_plan();
         plan_settled.store(true, std::memory_order_release);
     }
@@ -143,8 +154,9 @@ public:
             f->plan_fn   = plan_fn;
             f->plan_free = plan_free;
             f->plan_ctx.store(plan_ctx);
-        } else if (plan_ctx && plan_free) {
-            plan_free(plan_ctx);
+        } else {
+            if (plan_ctx && plan_free) plan_free(plan_ctx);
+            f->plan_settled.store(true, std::memory_order_release);
         }
 
         {
@@ -173,6 +185,30 @@ public:
         return 1;
     }
 
+    // Registers the picture now and runs its stage-1 enumeration on the worker thread.
+    int submit_deferred(uint64_t pic, MetalAv1HmeEnumFn fn, MetalAv1HmePlanFree free_fn, void* ctx) {
+        if (!enabled() || !fn) {
+            if (ctx && free_fn) free_fn(ctx);
+            return 0;
+        }
+        auto f            = std::make_shared<Frame>();
+        f->picture_number = pic;
+        f->defer_fn       = fn;
+        f->defer_free     = free_fn;
+        f->defer_ctx.store(ctx);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (frames_.count(pic)) {  // first submission stands
+                f->free_defer();
+                return 1;
+            }
+            if (frames_.size() >= kMaxFrames) evict_oldest_locked();
+            frames_[pic] = f;
+        }
+        enqueue_plan(f);
+        return 1;
+    }
+
     int lookup(uint64_t pic, const MetalAv1SadLoopJob* key, uint64_t* best_sad, int16_t* x, int16_t* y) {
         std::shared_ptr<Frame> f;
         {
@@ -185,9 +221,10 @@ public:
             (planner ? plan_misses_ : misses_).fetch_add(1, std::memory_order_relaxed);
             return 0;
         };
-        if (!f || key->sb_index >= f->num_sbs) return miss();
-        if (wait_for_gpu_ && !planner && f->plan_fn) {
-            // Testing mode: also wait for the level-1 planner, so misses measure prediction only.
+        if (!f) return miss();
+        if (wait_for_gpu_ && !planner) {
+            // Testing mode: also wait for deferred enumeration and the level-1 planner, so misses
+            // measure prediction only.
             while (!f->plan_settled.load(std::memory_order_acquire) && !f->cancel) std::this_thread::yield();
         }
         std::shared_ptr<Batch> batches[2];
@@ -199,6 +236,7 @@ public:
         }
         for (size_t bi = 0; bi < nb; ++bi) {
             Batch& b = *batches[bi];
+            if (key->sb_index >= b.sb_jobs.size()) continue;
             for (uint32_t idx : b.sb_jobs[key->sb_index]) {
                 if (!same_key(b.jobs[idx], *key)) continue;
                 if (!b.done.load(std::memory_order_acquire)) {
@@ -243,6 +281,11 @@ public:
 
     int in_planner() const { return tl_in_planner ? 1 : 0; }
 
+    bool deferred() {
+        std::call_once(init_once_, [this] { init(); });
+        return defer_;
+    }
+
     void shutdown() {
         {
             std::lock_guard<std::mutex> lk(plan_q_mtx_);
@@ -283,7 +326,7 @@ public:
                          (unsigned long long)fr, (unsigned long long)jobs_submitted_[0].load(),
                          (unsigned long long)hits_[0].load(), (unsigned long long)misses_.load(),
                          (unsigned long long)not_ready_[0].load(), fr ? gpu_us_.load() / 1000.0 / fr : 0.0,
-                         fr ? submit_us_.load() / 1000.0 / fr : 0.0, wait_us_.load() / 1000.0,
+                         fr ? (submit_us_.load() + defer_us_.load()) / 1000.0 / fr : 0.0, wait_us_.load() / 1000.0,
                          (unsigned long long)waits_.load());
             std::fprintf(stderr, " | %.2f Gabsdiff/frame", fr ? work_px_.load() / 1e9 / fr : 0.0);
             if (stage2_) {
@@ -314,6 +357,8 @@ private:
         wait_for_gpu_ = w && std::atoi(w) != 0;
         const char* l1 = std::getenv("METALAV1_HME_L1");  // 0 = stage 1 only (pre-HME + level 0)
         stage2_        = !(l1 && std::atoi(l1) == 0);
+        const char* a  = std::getenv("METALAV1_HME_ASYNC");  // 1 = enumerate stage 1 on the worker thread
+        defer_         = a && std::atoi(a) != 0;
         const char* r  = std::getenv("METALAV1_HME_REPEAT");  // benchmarking: N dispatches per batch
         repeat_        = r ? std::max(1, std::atoi(r)) : 1;
         executor_      = make_executor();
@@ -451,8 +496,52 @@ private:
         }
     }
 
-    void run_plan(const std::shared_ptr<Frame>& fp) {
+    // Deferred stage 1: enumerate on this thread, then launch like submit() does.
+    void run_defer(const std::shared_ptr<Frame>& fp) {
         Frame&                      f = *fp;
+        std::lock_guard<std::mutex> plk(f.plan_mtx);
+        void* ctx = f.defer_ctx.load();
+        if (f.cancel || !ctx) {
+            f.drop_plan();
+            return;
+        }
+        const auto          t0 = Clock::now();
+        MetalAv1HmeStage    st;
+        uint32_t            num_sbs   = 0;
+        MetalAv1HmePlanFn   plan_fn   = nullptr;
+        MetalAv1HmePlanFree plan_free = nullptr;
+        void*               plan_ctx  = nullptr;
+        std::memset(&st, 0, sizeof(st));
+        const int ok = f.defer_fn(ctx, f.picture_number, &f.cancel, &st, &num_sbs, &plan_fn, &plan_free, &plan_ctx);
+        f.free_defer();
+        if (plan_fn && stage2_ && ok) {
+            f.plan_fn   = plan_fn;
+            f.plan_free = plan_free;
+            f.plan_ctx.store(plan_ctx);
+        } else if (plan_ctx && plan_free) {
+            plan_free(plan_ctx);
+        }
+        f.num_sbs = num_sbs;
+        bool launched = false;
+        if (ok && !f.cancel && st.jobs && st.num_jobs && num_sbs) {
+            launched = build_batch(fp, st.planes, std::min<uint32_t>(st.num_planes, METALAV1_HME_MAX_PLANES), st.jobs,
+                                   st.num_jobs, /*stage=*/0) != nullptr;
+        }
+        std::free(st.jobs);
+        if (launched) {
+            frames_submitted_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!launched || !f.plan_fn) f.drop_plan();
+        defer_us_.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(),
+                            std::memory_order_relaxed);
+    }
+
+    void run_plan(const std::shared_ptr<Frame>& fp) {
+        Frame& f = *fp;
+        if (f.defer_ctx.load()) {
+            run_defer(fp);
+            return;
+        }
         std::lock_guard<std::mutex> plk(f.plan_mtx);
         void* ctx = f.plan_ctx.load();
         if (f.cancel || !ctx) {
@@ -511,6 +600,7 @@ private:
     bool                      wait_for_gpu_ = false;
     bool                      env_set_      = false;
     bool                      stage2_       = true;
+    bool                      defer_        = false;
     int                       repeat_       = 1;
     std::atomic<bool>         active_{true};  // preset default (configure())
     std::unique_ptr<Executor> executor_;
@@ -525,7 +615,7 @@ private:
     bool                               plan_stop_ = false;
 
     std::atomic<uint64_t> work_px_{0}, frames_submitted_{0}, misses_{0}, gpu_us_{0}, submit_us_{0}, wait_us_{0},
-        waits_{0}, verified_{0}, mismatches_{0}, planned_{0}, plan_us_{0}, plan_hits_{0}, plan_misses_{0};
+        waits_{0}, verified_{0}, mismatches_{0}, planned_{0}, plan_us_{0}, plan_hits_{0}, plan_misses_{0}, defer_us_{0};
     std::atomic<uint64_t> jobs_submitted_[2]{}, hits_[2]{}, not_ready_[2]{};
 };
 
@@ -558,6 +648,15 @@ int metalav1_hme_lookup(uint64_t picture_number, const MetalAv1SadLoopJob* key, 
 
 void metalav1_hme_release(uint64_t picture_number) {
     ExactHme::instance().release(picture_number);
+}
+
+int metalav1_hme_deferred_enabled(void) {
+    return ExactHme::instance().deferred() ? 1 : 0;
+}
+
+int metalav1_hme_submit_deferred(uint64_t picture_number, MetalAv1HmeEnumFn enumerate, MetalAv1HmePlanFree free_ctx,
+                                 void* ctx) {
+    return ExactHme::instance().submit_deferred(picture_number, enumerate, free_ctx, ctx);
 }
 
 int metalav1_hme_in_planner(void) {

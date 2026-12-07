@@ -10,7 +10,7 @@
 // Environment (emulator only):
 //   METALAV1_EMU_THREADS=N      worker threads per batch (default 4)
 //   METALAV1_EMU_DELAY_US=N     extra latency before each batch completes (tests the not-ready path)
-//   METALAV1_EMU_CORRUPT=1      move every result one position right (negative test: the encode must
+//   METALAV1_EMU_CORRUPT=1      mirror every result position in its window (negative test: the encode must
 //                               change, which proves the results are really consumed)
 #include "svt_exact_hme_core.h"
 
@@ -86,7 +86,10 @@ public:
             auto              work = [&] {
                 for (size_t i; (i = next.fetch_add(1)) < raw->jobs.size();) {
                     SadLoopResultGPU r = reference_sad_loop(raw->arena.data(), raw->jobs[i]);
-                    if (corrupt && r.best_sad != 0xFFFFFFFFu) r.x = (int16_t)((r.x + 1) % raw->jobs[i].sa_w);
+                    if (corrupt && r.best_sad != 0xFFFFFFFFu) {
+                        r.x = (int16_t)(raw->jobs[i].sa_w - 1 - r.x);  // mirror the position in the window
+                        r.y = (int16_t)(raw->jobs[i].sa_h - 1 - r.y);
+                    }
                     raw->out[i] = r;
                 }
             };

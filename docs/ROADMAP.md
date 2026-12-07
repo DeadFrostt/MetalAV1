@@ -120,10 +120,16 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
   (`tools/host_emu`, CPU executor): P2/P4/P5/P6 encodes byte-identical, and with `METALAV1_HME_WAIT=1` **100% of
   level-1 searches predicted** (0 misses; e.g. 19,120 of 19,120 on a 540p clip at P4). Needs on-device measurement:
   stage-2 latency vs. when ME reaches each block (`L1 ... gpu not ready` in `METALAV1_STATS=1`), and end-to-end fps.
+  Also (opt-in, `METALAV1_HME_ASYNC=1`): **stage-1 enumeration off the picture-decision thread.** The PD hook only
+  snapshots the PCS (shallow copy, so the worker sees exactly what the synchronous hook would) and the ME context; the
+  enumeration, its zero-motion SADs and the submission run on the runtime's worker thread, under the same
+  never-after-release rule as the planner. Emulator: byte-identical at P2–P6 with 0, 3 and 30 ms of simulated GPU
+  latency, 100% predicted with `METALAV1_HME_WAIT=1`, ASan-clean. It trades PD-thread time for later GPU results (ME
+  may reach a block first and run it on the CPU), so it is the candidate for P6+ but stays off until measured
+  (`scripts/bench_chip.sh` A/Bs it).
   Remaining: the integer full-pel search (85-partition SADs around the final HME centre: a third stage planned from
   the level-1 results the same way), HME level 2 (full resolution; P≤1 only), TF (MCTF) ME and the dg-detector's L0
-  search through the same lookup, enumeration off the PD thread (unlocks P6+), kernel register blocking (est. ~2x:
-  rows reused across vertical positions).
+  search through the same lookup, kernel register blocking (est. ~2x: rows reused across vertical positions).
 - [~] 7.3 Exact (quality-neutral) GPU offload of TPL / loop-restoration stats / CDEF search. Re-profiled with exact HME
   on (BENCHMARKS §7.4): these stages are now only 8.3% of busy CPU at P4 (CDEF 3.7%, LR 2.6%, TPL 2.0%), mode
   decision is 75.6%.

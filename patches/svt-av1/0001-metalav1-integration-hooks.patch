@@ -819,7 +819,7 @@ index 1d4d2d0..fbb2747 100644
                                  if (pcs->gm_ctrls.enabled && (!pcs->gm_ctrls.pp_enabled || pcs->gm_pp_detected)) {
                                      svt_aom_global_motion_estimation(pcs, input_pic);
 diff --git a/Source/Lib/Codec/motion_estimation.c b/Source/Lib/Codec/motion_estimation.c
-index d395874..3f54913 100644
+index d395874..15582cc 100644
 --- a/Source/Lib/Codec/motion_estimation.c
 +++ b/Source/Lib/Codec/motion_estimation.c
 @@ -29,6 +29,30 @@
@@ -960,7 +960,7 @@ index d395874..3f54913 100644
          x += r.x;
          y += r.y;
          if (sad < best || (sad == best && (y < by || (y == by && x < bx)))) {
-@@ -2341,6 +2444,430 @@ static void init_zz_sad(PictureParentControlSet* pcs, MeContext* me_ctx, uint32_
+@@ -2341,6 +2444,507 @@ static void init_zz_sad(PictureParentControlSet* pcs, MeContext* me_ctx, uint32_
      }
  }
  
@@ -1128,6 +1128,7 @@ index d395874..3f54913 100644
 +    Mav1SbZz*                sb;
 +    MetalAv1PlaneDesc        planes[METALAV1_HME_MAX_PLANES];  // quarter-resolution source + references
 +    uint32_t                 num_planes;
++    PictureParentControlSet* owned_pcs;  // deferred mode: the PCS snapshot, freed with the plan
 +} Mav1PlanCtx;
 +
 +static int  mav1_hme_plan_l1(void* ctx, uint64_t picture_number, const volatile int* cancel, MetalAv1HmeStage* out);
@@ -1136,13 +1137,19 @@ index d395874..3f54913 100644
 +    if (c) {
 +        free(c->me);
 +        free(c->sb);
++        free(c->owned_pcs);
 +        free(c);
 +    }
 +}
 +
-+// Called from the picture-decision hook with a MeContext configured by svt_aom_sig_deriv_me().
-+// Returns 1 if the picture's searches were queued on the GPU.
-+int metalav1_exact_hme_submit(PictureParentControlSet* pcs, MeContext* me_ctx) {
++// Enumerates the stage-1 (pre-HME / level-0) window searches of one picture into `out` (jobs malloc()ed),
++// and builds the level-1 planner context (*plan_out, may stay NULL). Runs on the picture-decision thread,
++// or with METALAV1_HME_ASYNC=1 on the runtime's worker thread against a PCS snapshot. Returns 1 if there
++// are jobs.
++static int mav1_exact_hme_enumerate(PictureParentControlSet* pcs, MeContext* me_ctx, const volatile int* cancel,
++                                    MetalAv1HmeStage* out, uint32_t* num_sbs_out, Mav1PlanCtx** plan_out) {
++    *plan_out    = NULL;
++    *num_sbs_out = 0;
 +    if (!me_ctx->enable_hme_flag || !me_ctx->enable_hme_level0_flag || pcs->pa_ref_pic_wrapper == NULL) {
 +        return 0;
 +    }
@@ -1155,7 +1162,7 @@ index d395874..3f54913 100644
 +    EbPictureBufferDesc* src4      = pa->quarter_downsampled_picture_ptr;
 +    const uint8_t        nref[2]   = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
 +
-+    MetalAv1PlaneDesc    planes[1 + METALAV1_SVT_MAX_TOTAL_REFS];
++    MetalAv1PlaneDesc*   planes     = out->planes;  // METALAV1_HME_MAX_PLANES == 1 + METALAV1_SVT_MAX_TOTAL_REFS
 +    uint32_t             num_planes = 0;
 +    EbPictureBufferDesc* ref16[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
 +    uint16_t             dist[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
@@ -1223,7 +1230,7 @@ index d395874..3f54913 100644
 +    const bool plan_l1 = me_ctx->enable_hme_level1_flag && have_quarter && (have_full || !need_l0r0);
 +    Mav1SbZz*  sb_zz   = plan_l1 ? (Mav1SbZz*)calloc((size_t)sbs_x * sbs_y, sizeof(Mav1SbZz)) : NULL;
 +
-+    for (uint32_t sy = 0; sy < sbs_y; ++sy) {
++    for (uint32_t sy = 0; sy < sbs_y && !(cancel && *cancel); ++sy) {
 +        for (uint32_t sx = 0; sx < sbs_x; ++sx) {
 +            const uint32_t b64_index    = sx + sy * sbs_x;
 +            const uint32_t org_x        = sx * BLOCK_SIZE_64;
@@ -1369,29 +1376,99 @@ index d395874..3f54913 100644
 +        }
 +    }
 +    free(sb_zz);
++    if ((cancel && *cancel) || !l.n) {
++        mav1_hme_plan_free(plan);
++        free(l.jobs);
++        return 0;
++    }
++    out->num_planes = num_planes;
++    out->jobs       = l.jobs;
++    out->num_jobs   = l.n;
++    *num_sbs_out    = sbs_x * sbs_y;
++    *plan_out       = plan;
++    return 1;
++}
++
++// Called from the picture-decision hook with a MeContext configured by svt_aom_sig_deriv_me().
++// Returns 1 if the picture's searches were queued on the GPU.
++int metalav1_exact_hme_submit(PictureParentControlSet* pcs, MeContext* me_ctx) {
++    MetalAv1HmeStage st;
++    uint32_t         num_sbs = 0;
++    Mav1PlanCtx*     plan    = NULL;
++    memset(&st, 0, sizeof(st));
++    if (!mav1_exact_hme_enumerate(pcs, me_ctx, NULL, &st, &num_sbs, &plan)) {
++        return 0;
++    }
 +    // On failure (return 0) the runtime has already freed the plan.
-+    int ok = l.n ? metalav1_hme_submit(pcs->picture_number,
-+                                       sbs_x * sbs_y,
-+                                       planes,
-+                                       num_planes,
-+                                       l.jobs,
-+                                       l.n,
++    const int ok = metalav1_hme_submit(pcs->picture_number,
++                                       num_sbs,
++                                       st.planes,
++                                       st.num_planes,
++                                       st.jobs,
++                                       st.num_jobs,
 +                                       plan ? mav1_hme_plan_l1 : NULL,
 +                                       plan ? mav1_hme_plan_free : NULL,
-+                                       plan)
-+                 : 0;
-+    if (!l.n) {
-+        mav1_hme_plan_free(plan);
-+    }
-+    free(l.jobs);
++                                       plan);
++    free(st.jobs);
 +    return ok;
++}
++
++// METALAV1_HME_ASYNC=1: snapshot what the enumeration reads and run it on the runtime's worker thread.
++// The snapshot is a shallow copy of the PCS taken now, so the worker sees exactly the state the
++// synchronous hook would have seen; the pictures it points to stay alive until the picture's ME is done,
++// and the runtime never runs the enumeration (or the planner) after that.
++typedef struct {
++    PictureParentControlSet* pcs;  // snapshot (owned until handed to the plan)
++    MeContext*               me;
++} Mav1DeferCtx;
++
++static void mav1_hme_defer_free(void* vctx) {
++    Mav1DeferCtx* c = (Mav1DeferCtx*)vctx;
++    if (c) {
++        free(c->pcs);
++        free(c->me);
++        free(c);
++    }
++}
++
++static int mav1_hme_defer_enumerate(void* vctx, uint64_t picture_number, const volatile int* cancel,
++                                    MetalAv1HmeStage* out, uint32_t* num_sbs, MetalAv1HmePlanFn* plan_fn,
++                                    MetalAv1HmePlanFree* plan_free, void** plan_ctx) {
++    (void)picture_number;
++    Mav1DeferCtx* c    = (Mav1DeferCtx*)vctx;
++    Mav1PlanCtx*  plan = NULL;
++    const int     ok   = mav1_exact_hme_enumerate(c->pcs, c->me, cancel, out, num_sbs, &plan);
++    if (plan) {
++        plan->owned_pcs = c->pcs;  // the planner reads the same snapshot
++        c->pcs          = NULL;
++        *plan_fn        = mav1_hme_plan_l1;
++        *plan_free      = mav1_hme_plan_free;
++        *plan_ctx       = plan;
++    }
++    return ok;
++}
++
++int metalav1_exact_hme_submit_deferred(PictureParentControlSet* pcs, MeContext* me_ctx) {
++    Mav1DeferCtx* c = (Mav1DeferCtx*)calloc(1, sizeof(Mav1DeferCtx));
++    if (!c) {
++        return 0;
++    }
++    c->pcs = (PictureParentControlSet*)malloc(sizeof(PictureParentControlSet));
++    c->me  = (MeContext*)malloc(sizeof(MeContext));
++    if (!c->pcs || !c->me) {
++        mav1_hme_defer_free(c);
++        return 0;
++    }
++    memcpy(c->pcs, pcs, sizeof(PictureParentControlSet));
++    memcpy(c->me, me_ctx, sizeof(MeContext));
++    return metalav1_hme_submit_deferred(pcs->picture_number, mav1_hme_defer_enumerate, mav1_hme_defer_free, c);
 +}
 +#endif
 +
  /*******************************************
   * performs hierarchical ME for a 64x64 block for every ref frame
   *******************************************/
-@@ -2967,6 +3494,115 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
+@@ -2967,6 +3571,115 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
      return true;
  }
  
@@ -1507,7 +1584,7 @@ index d395874..3f54913 100644
  EbErrorType svt_aom_motion_estimation_b64(
      PictureParentControlSet* pcs, // input parameter, Picture Control Set Ptr
      uint32_t                 b64_index, // input parameter, SB Index
-@@ -2998,6 +3634,106 @@ EbErrorType svt_aom_motion_estimation_b64(
+@@ -2998,6 +3711,106 @@ EbErrorType svt_aom_motion_estimation_b64(
      // processed b64, which can drive an out-of-bounds reference fetch in inter prediction
      // (observed as a SIGSEGV in svt_av1_convolve_2d_copy_sr_neon on edge SBs at >=1080p RTC).
      init_me_hme_data(me_ctx);
@@ -1614,7 +1691,7 @@ index d395874..3f54913 100644
      // The list0/ref0 zero-MV SAD is used by both the static-block bypass and the HME zz SAD init.
      const uint32_t l0r0_zz_sad = me_ctx->me_static_b64_th || me_ctx->me_early_exit_th || me_ctx->me_safe_limit_zz_th
          ? get_zz_sad(me_ctx->me_ds_ref_array[0][0].picture_ptr,
-@@ -3027,6 +3763,30 @@ EbErrorType svt_aom_motion_estimation_b64(
+@@ -3027,6 +3840,30 @@ EbErrorType svt_aom_motion_estimation_b64(
              me_prune_ref(me_ctx);
          }
      }
@@ -1646,22 +1723,23 @@ index d395874..3f54913 100644
      if (me_ctx->me_type != ME_MCTF) {
          {
 diff --git a/Source/Lib/Codec/motion_estimation.h b/Source/Lib/Codec/motion_estimation.h
-index 08940b1..5a04faf 100644
+index 08940b1..b343d05 100644
 --- a/Source/Lib/Codec/motion_estimation.h
 +++ b/Source/Lib/Codec/motion_estimation.h
-@@ -153,6 +153,10 @@ void svt_ext_eight_sad_calculation_32x32_64x64_c(const uint32_t p_sad16x16[16][8
+@@ -153,6 +153,11 @@ void svt_ext_eight_sad_calculation_32x32_64x64_c(const uint32_t p_sad16x16[16][8
  
  // factor to slowdown the ME search region growth to MAX
  uint16_t svt_aom_get_scaled_picture_distance(uint16_t dist);
 +#ifdef METALAV1_ENABLE
 +// MetalAV1 exact GPU HME: queue one picture's pre-HME / HME level-0 searches (see motion_estimation.c).
 +int metalav1_exact_hme_submit(PictureParentControlSet* pcs, MeContext* me_ctx);
++int metalav1_exact_hme_submit_deferred(PictureParentControlSet* pcs, MeContext* me_ctx);
 +#endif
  
  #ifdef __cplusplus
  }
 diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
-index 19d6648..8e2601a 100644
+index 19d6648..f65a21c 100644
 --- a/Source/Lib/Codec/pd_process.c
 +++ b/Source/Lib/Codec/pd_process.c
 @@ -33,6 +33,11 @@
@@ -1676,7 +1754,7 @@ index 19d6648..8e2601a 100644
  #include "aom_dsp_rtcd.h"
  
  #include "pic_operators.h"
-@@ -4257,6 +4262,132 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+@@ -4257,6 +4262,137 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
      return similar_brightness_refs;
  }
  
@@ -1710,7 +1788,12 @@ index 19d6648..8e2601a 100644
 +            svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
 +            if (metalav1_hme_exact_enabled()) {
 +                // Exact mode: SVT's own ME runs on the CPU; only its window searches come from the GPU.
-+                metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
++                // METALAV1_HME_ASYNC=1 moves the enumeration off this (serial) thread.
++                if (metalav1_hme_deferred_enabled()) {
++                    metalav1_exact_hme_submit_deferred(pcs, &tmp_me_ctx);
++                } else {
++                    metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
++                }
 +                return;
 +            }
 +
@@ -1809,7 +1892,7 @@ index 19d6648..8e2601a 100644
  static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
      EbObjectWrapper* me_wrapper;
      EbObjectWrapper* out_results_wrapper;
-@@ -4356,6 +4487,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+@@ -4356,6 +4492,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
      // Snapshot the count, pcs can get reset at the last iteration
      const uint32_t me_segments_total_count = pcs->me_segments_total_count;
  
@@ -1820,7 +1903,7 @@ index 19d6648..8e2601a 100644
      for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
          // Get Empty Results Object
          svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
-@@ -5148,6 +5283,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+@@ -5148,6 +5288,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
          }
      }
  

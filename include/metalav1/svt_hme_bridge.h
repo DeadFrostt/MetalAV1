@@ -77,6 +77,23 @@ int metalav1_hme_submit(uint64_t picture_number, uint32_t num_sbs, const MetalAv
                         uint32_t num_planes, const MetalAv1SadLoopJob* jobs, uint32_t num_jobs,
                         MetalAv1HmePlanFn plan, MetalAv1HmePlanFree plan_free, void* plan_ctx);
 
+// Deferred stage 1 (METALAV1_HME_ASYNC=1): the picture-decision hook only snapshots its inputs; the
+// enumeration runs on the runtime's worker thread, off SVT's serial picture-decision thread. Same
+// lifetime rules as the planner (runs at most once, never after release() returned, polls *cancel).
+// Fills `out` with the stage-1 jobs (malloc()ed; freed by the runtime) and the number of 64x64 blocks,
+// and may hand back a stage-2 planner. Returns 1 if `out` holds jobs.
+typedef int (*MetalAv1HmeEnumFn)(void* ctx, uint64_t picture_number, const volatile int* cancel,
+                                 MetalAv1HmeStage* out, uint32_t* num_sbs, MetalAv1HmePlanFn* plan,
+                                 MetalAv1HmePlanFree* plan_free, void** plan_ctx);
+
+// 1 if METALAV1_HME_ASYNC=1 (opt-in until measured on device).
+int metalav1_hme_deferred_enabled(void);
+
+// Registers the picture and queues `enumerate` on the worker thread; `free_ctx(ctx)` is called exactly
+// once. Returns 1 if queued (or the picture was already submitted).
+int metalav1_hme_submit_deferred(uint64_t picture_number, MetalAv1HmeEnumFn enumerate, MetalAv1HmePlanFree free_ctx,
+                                 void* ctx);
+
 // Looks up one call (all key fields must match). On a hit writes SVT's outputs (best SAD and the
 // position within the window) and returns 1; returns 0 if the CPU kernel must run.
 int metalav1_hme_lookup(uint64_t picture_number, const MetalAv1SadLoopJob* key, uint64_t* best_sad,
