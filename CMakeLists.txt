@@ -85,6 +85,7 @@ add_library(metalav1_core STATIC
     src/backend/command_queue.mm
     src/backend/metal_backend.mm
     src/backend/svt_me_pipeline.mm
+    src/backend/svt_exact_hme_core.cpp
     src/backend/svt_exact_hme.mm
     src/backend/svt_exact_cdef.mm
     src/backend/scheduler.cpp

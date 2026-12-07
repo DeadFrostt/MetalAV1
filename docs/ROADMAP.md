@@ -109,9 +109,21 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
   at 0.00% BD-rate change** (identical md5); P6/P8 neutral, P10 −9% (job enumeration on the serial PD thread), so the
   default is on at P≤5 only. Tests: `metalav1_hme_exact` (57k window searches vs SVT C and NEON, 0 mismatches) and
   `metalav1_exact_me_encode` (encodes at P2/P4/P6/P10 byte-identical to CPU-only).
-  Remaining: HME L1 and the integer full-pel search (data-dependent windows — needs a second GPU pass or
-  CPU-side prediction), TF (MCTF) ME and the dg-detector's L0 search through the same lookup, enumeration off the PD
-  thread (unlocks P6+), kernel register blocking (est. ~2x: rows reused across vertical positions).
+  Part 2 (2026-12-07): **exact GPU HME level 1** as a second GPU stage. Level-1 windows are centred on level-0
+  results, so they are planned once stage 1 is back: the runtime (now platform independent,
+  `src/backend/svt_exact_hme_core.cpp`; Metal executor in `svt_exact_hme.mm`) runs a per-picture planner on its own
+  worker thread that replays SVT's `prehme_b64()` / `hme_level0_b64()` — the same functions, on a copy of the ME
+  context, with the level-0 searches answered from stage 1 and the zero-motion state cached by the enumeration — and
+  records the searches `hme_level1_b64()` makes instead of running them. Those are submitted as stage 2 to a 32x32
+  variant of the kernel (`svt_sad_loop_u8_w32`); `hme_level_1_dedup()` looks them up like level 0. Release waits for
+  a running planner, so it never touches a picture after its ME completed. Verified without a Mac by the host emulator
+  (`tools/host_emu`, CPU executor): P2/P4/P5/P6 encodes byte-identical, and with `METALAV1_HME_WAIT=1` **100% of
+  level-1 searches predicted** (0 misses; e.g. 19,120 of 19,120 on a 540p clip at P4). Needs on-device measurement:
+  stage-2 latency vs. when ME reaches each block (`L1 ... gpu not ready` in `METALAV1_STATS=1`), and end-to-end fps.
+  Remaining: the integer full-pel search (85-partition SADs around the final HME centre: a third stage planned from
+  the level-1 results the same way), HME level 2 (full resolution; P≤1 only), TF (MCTF) ME and the dg-detector's L0
+  search through the same lookup, enumeration off the PD thread (unlocks P6+), kernel register blocking (est. ~2x:
+  rows reused across vertical positions).
 - [~] 7.3 Exact (quality-neutral) GPU offload of TPL / loop-restoration stats / CDEF search. Re-profiled with exact HME
   on (BENCHMARKS §7.4): these stages are now only 8.3% of busy CPU at P4 (CDEF 3.7%, LR 2.6%, TPL 2.0%), mode
   decision is 75.6%.

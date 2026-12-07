@@ -16,9 +16,10 @@ for clip in "${CLIPS[@]}"; do
     METALAV1_ME_EXACT=1 METALAV1_STATS=1 "$ENC" -i "$clip" -b "$TMP/gpu.ivf" --preset "$preset" --crf 32 -n 24 \
       >/dev/null 2>"$TMP/gpu.log"
     hits=$(grep -ao 'hits=[0-9]*' "$TMP/gpu.log" | head -1 || true)
+    l1=$(grep -ao 'L1: planned=[0-9]* jobs=[0-9]* hits=[0-9]*' "$TMP/gpu.log" | sed 's/planned=[0-9]* //' || true)
     runs=$((runs + 1))
     if cmp -s "$TMP/cpu.ivf" "$TMP/gpu.ivf"; then
-      echo "ok   $(basename "$clip") P$preset HME ($hits)"
+      echo "ok   $(basename "$clip") P$preset HME ($hits; $l1)"
     else
       echo "FAIL $(basename "$clip") P$preset: exact-GPU HME bitstream differs from CPU-only"; fail=1
     fi

@@ -83,8 +83,9 @@ ffmpeg -i video.ivf -i input.mp4 -map 0:v -map 1:a -c copy output.mkv
 
 Useful environment switches: `METALAV1_GPU=0|1`, `METALAV1_STATS=1` (GPU timing summary), `METALAV1_ME_EXACT`
 (unset: exact GPU HME at presets ≤ 5; `1`: at every preset; `0`: legacy approximate GPU ME + lookahead hints, which
-change the bitstream), `METALAV1_HME_VERIFY=1` (diagnostic: recompute every GPU window search on the CPU and count
-mismatches), `METALAV1_CDEF_EXACT=1` (opt-in exact GPU CDEF strength search: identical output, currently slower —
+change the bitstream), `METALAV1_HME_L1=0` (exact HME without the level-1 stage), `METALAV1_HME_VERIFY=1`
+(diagnostic: recompute every GPU window search on the CPU and count mismatches), `METALAV1_HME_WAIT=1` (testing: wait
+for the GPU instead of falling back to the CPU, so every miss is a misprediction), `METALAV1_CDEF_EXACT=1` (opt-in exact GPU CDEF strength search: identical output, currently slower —
 see the roadmap), `METALAV1_ME_VERIFY=1` (diagnostic for the legacy approximate ME).
 
 ## Verifying and benchmarking
@@ -93,6 +94,7 @@ see the roadmap), `METALAV1_ME_VERIFY=1` (diagnostic for the legacy approximate 
 |---|---|
 | Unit + bit-exactness tests | `ctest --test-dir build/metalav1 --output-on-failure` |
 | Exact GPU ME == CPU-only encode (needs test clips) | `scripts/verify_exact_me.sh` |
+| Same check on any host, no Metal (CPU emulation of the GPU side) | `tools/host_emu/` (see its README) |
 | Real-data decoder match (needs test clips + dav1d) | `scripts/verify_decoder_match.sh` |
 | Speed vs BD-rate frontier, equal-quality speedup | `python3 scripts/frontier.py --help` (`scripts/run_frontier_p7.sh` for the standard sweep) |
 | Interleaved A/B of encoder variants | `python3 scripts/ab_encoders.py --help` |
@@ -104,9 +106,9 @@ and never claim speed bought with quality.
 
 ## Roadmap (next few months)
 
-1. **Bit-exact GPU motion search** — part 1 (pre-HME + HME level 0) is done and byte-identical; next: HME level 1, the
-   integer full-pel search, temporal-filter ME, and moving job enumeration off the serial picture-decision thread so
-   it also pays at P6+.
+1. **Bit-exact GPU motion search** — pre-HME, HME level 0 and HME level 1 run on the GPU, byte-identical (level 1
+   via a second GPU stage planned from level-0 results); next: the integer full-pel search, temporal-filter ME, and
+   moving job enumeration off the serial picture-decision thread so it also pays at P6+.
 2. **More exact offloads** — TPL lookahead, loop-restoration statistics and CDEF search on the GPU (~8–10% of P4 CPU).
 3. **Target:** P4-level quality at ~1.5x SVT P4 speed on a base M4; more on M4 Pro/Max.
 4. **Longer term research** — GPU-resident encode pass (decision + prediction + transform + reconstruction on GPU,
