@@ -545,3 +545,32 @@ entropy coding 4.7%, CDEF 3.7% (search ~3.2%), loop restoration 2.6% (search ~2.
 the encoder a frame's search takes 2.0–4.9 ms of GPU time (shared with the HME batches, and the GPU clocks down
 between bursts), and CDEF threads waited 3–5 ms per frame. Without waiting (`METALAV1_CDEF_WAIT=0`, CPU search when
 the GPU is behind) the GPU result was never ready in time: 0 of 13,303 filter blocks.
+
+### 7.5 Other Apple Silicon chips (issue #3)
+
+All results above are from one base M4. Chips differ in exactly the things this design depends on: GPU core count
+and clock (how fast a picture's batches return), P/E core mix (how fast SVT's ME threads reach each block), and
+memory bandwidth. `scripts/bench_chip.sh` measures one machine end to end and prints a block for this table: it
+records the hardware and toolchain, runs `ctest`, then interleaves CPU-only SVT-AV1 with the exact GPU paths on
+the same binary (`scripts/ab_encoders.py`; exact variants must match CPU-only's md5, so the fps ratio *is* the
+equal-quality speedup), and collects the per-stage hit/readiness counters. `FRONTIER=1` adds the full P2–P8
+frontier (`scripts/run_frontier_p7.sh`, ~1–2 h).
+
+```bash
+# clips: build/test_clips/real_park_joy_1080p.y4m, real_pedestrian_1080p.y4m (Xiph, see README)
+scripts/bench_chip.sh                      # P4 and P6, whole clips, 3 runs, CRF 30
+PRESETS="2 4 6 8" FRAMES=200 scripts/bench_chip.sh
+```
+
+| Chip | CPU (P+E) | GPU cores | Memory | macOS / clang | P4 exact HME L0 | + L1 | + L1 async | P6 + L1 async | Source |
+|---|---|---:|---:|---|---:|---:|---:|---:|---|
+| M4 | 4+6 | 10 | 16 GB | 27.2.1 / 21.0.0 | 1.04–1.11x | pending | pending | pending | §7.3 |
+| M1 / M1 Pro / M1 Max | | | | | | | | | wanted |
+| M2 / M2 Pro / M2 Max | | | | | | | | | wanted |
+| M3 / M3 Pro / M3 Max | | | | | | | | | wanted |
+| M4 Pro / M4 Max | | | | | | | | | wanted |
+
+Speedups are fps vs CPU-only SVT-AV1 on the same machine (pedestrian–park_joy range); every exact row must be
+"identical" in the report's Bitstreams column. What to look for: on chips with more GPU cores the `gpu not ready`
+counters should fall and the level-1 / async columns gain; on M1 (no `i8mm`, older GPU) the CPU baseline is slower,
+which favours the offload. Please attach the whole `build/bench_chip/<timestamp>/` directory to issue #3.
