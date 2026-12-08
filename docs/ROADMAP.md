@@ -196,8 +196,12 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
   **1.18x–1.28x at P8, 1.15x–1.25x at P10–P12 on high-bitrate clips (park_joy, crowd_run); 0.97x–1.07x on
   low-bitrate clips (pedestrian, rush_hour)**. Default from P8 up (inheritance off + Metal ME, brain off); opt-in at
   P6–P7, where it ranges from +20% to −5% with the content. Not bit-exact with upstream by construction.
-  Open: a deterministic per-sequence gate (e.g. from lookahead statistics and QP) that turns inheritance off only
-  where entropy coding is long, to keep the gain at P6–P7 without the loss on low-bitrate content.
+  **Gate at P6–P7 (2026-12-08, BENCHMARKS §10):** per picture, inheritance off iff its mean 64x64 ME distortion ≥
+  11000 + 750 × (CRF − 24) (deterministic: the picture's own lookahead statistics; CRF mode, 8-bit). Default on
+  with the GPU. Measured: +3% to +14% fps on high-bitrate clips (park_joy, ducks_take_off, crowd_run), 0.985–1.007
+  on low-bitrate clips, BD-rate −0.5% to +0.6% over 12 clips. The threshold is fitted on those 12 clips (not held
+  out), and the speed table covers 7 of them. Open: validate on unseen clips and at other resolutions / 10-bit;
+  consider gating P8+ the same way to save the ≤ 1% BD-rate on low-bitrate content.
 - [ ] 7.6 **Status against the 20x goal (2026-12-08).** Fastest measured: 284–490 fps 1080p at P12 quality, 5–8x
   SVT P4's fps. A GPU-resident encode pass is bounded by entropy coding + loop filters on the CPU (~700–900 fps on
   park_joy if the GPU were free) and by GPU time of the same order as the CPU path it replaces (BENCHMARKS §9.3);
@@ -265,6 +269,8 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
   with the QoS scheme above. The P-core share of their mode decision rose from 0.72 to 0.85–0.88, the wall time did
   not change (35–40 ms at layers 3/4): the picture needs ~125 ms of P-core work either way.
 - **More pictures in flight at P4 (`--lp 5`, `--lp 6`):** identical bitstream, 0–3% slower.
+- **Exact GPU HME as a default at P6–P7 (2026-12-08):** with the inheritance gate, −4 to −6% on low-bitrate clips
+  and ±1–3% elsewhere (BENCHMARKS §10.2). Stays on at P≤5 only; `METALAV1_HME_MAX_PRESET` moves it for testing.
 - **Entropy-context inheritance off at P4–P5 (2026-12-07/08):** P4 4% slower (BENCHMARKS §8.4), P5 +7% on park_joy
   and −3% on pedestrian. The P cores are the limit there; overlapping more pictures slows each one down.
 - **Taking entropy coding off the reference chain *exactly* (not implemented, 2026-12-07; superseded at P8+ by

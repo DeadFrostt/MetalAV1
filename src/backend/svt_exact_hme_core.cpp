@@ -140,7 +140,9 @@ public:
     // costs more than the offload saves (P10 -9%). METALAV1_ME_EXACT=1/0 overrides.
     void configure(int enc_mode) {
         std::call_once(init_once_, [this] { init(); });
-        if (!env_set_) active_.store(enc_mode <= kMaxDefaultPreset, std::memory_order_release);
+        const char* m       = std::getenv("METALAV1_HME_MAX_PRESET");  // tuning: highest preset with exact HME on
+        const int   max_def = m ? std::atoi(m) : kMaxDefaultPreset;
+        if (!env_set_) active_.store(enc_mode <= max_def, std::memory_order_release);
     }
 
     int submit(uint64_t pic, uint32_t num_sbs, const MetalAv1PlaneDesc* planes, uint32_t num_planes,

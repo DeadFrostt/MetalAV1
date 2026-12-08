@@ -826,3 +826,77 @@ Check of the shipped defaults (no environment variables) against upstream behavi
   0.87 ms per frame back to back (§6.9) and a 1080p plane of inverse transforms 0.3 ms (§6.4); a full encode pass on
   the GPU is several ms per frame, i.e. a few hundred fps — the same order as the CPU path it would replace.
   A GPU-resident pass can therefore add to the CPU's throughput (both encoding at once), not multiply it.
+
+---
+
+## Phase 10 — Per-picture gate for entropy-context inheritance at P6–P7 (2026-12-08)
+
+Same machine and build as §9 (3de5803 + working tree); AC power for the BD-rate runs. Twelve Xiph 1080p clips: the
+four of §9 plus the first 300 frames of `ducks_take_off`, `in_to_tree`, `old_town_cross` (50 fps), `riverbed`,
+`station2`, `sunflower`, `tractor`, `blue_sky` (25 fps).
+
+§9.2 left P6–P7 opt-in because turning inheritance off there ranged from +20% to −5% with the content. The gate
+decides per picture, when it enters the closed loop (picture manager), from the picture's own open-loop statistics,
+so the decision is the same in every run: inheritance off iff `norm_me_dist` (mean 64x64 ME distortion, final after
+ME) ≥ 11000 + 750 × (CRF − 24). CRF mode and 8-bit only; otherwise upstream behaviour. Active at the two presets
+below the always-off threshold (P6, P7) when the GPU is on; `METALAV1_CDF_GATE=0` disables it,
+`METALAV1_CDF_GATE_SCALE=<percent>` scales the threshold. With inheriting and non-inheriting pictures mixed, a
+reference stays in the reference list until it is packetized, as upstream does.
+
+Where the threshold comes from: a speed matrix over the 12 clips at CRF 24 and 36 (inheritance on vs off, P6–P12).
+Turning inheritance off paid at P6 where the stream was above roughly 400 kbit per frame (park_joy, crowd_run,
+ducks_take_off, riverbed at both CRFs; in_to_tree, old_town_cross, tractor, blue_sky at CRF 24 only), and the
+threshold separates those cases by ME distortion. That matrix was taken on a machine in use and is noisy (single
+cells off by ±20%), so it was only used for this ranking. **The threshold is fitted on the same 12 clips it is
+evaluated on below; this is not a held-out result.**
+
+### 10.1 BD-rate (`scripts/run_frontier_p10.sh`, 4 CRFs, every stream `dav1d` PASS)
+
+BD PSNR-Y of the gated default against SVT at the same preset (CPU-only, upstream behaviour); `a` = inheritance
+off for every picture, for comparison.
+
+| Clip | P6 gate | P6 `a` | P7 gate |
+|---|---:|---:|---:|
+| park_joy | −0.33% | −0.36% | −0.28% |
+| pedestrian | +0.06% | −0.29% | +0.04% |
+| crowd_run | −0.02% | +0.04% | +0.23% |
+| rush_hour | −0.05% | +0.91% | +0.03% |
+| ducks_take_off | −0.16% | −0.16% | −0.31% |
+| in_to_tree | +0.20% | +0.84% | −0.01% |
+| old_town_cross | −0.53% | −1.07% | −0.73% |
+| riverbed | +0.61% | +0.63% | +0.49% |
+| station2 | 0.00% | +0.19% | 0.00% |
+| sunflower | 0.00% | +0.03% | +0.02% |
+| tractor | +0.02% | −0.34% | +0.08% |
+| blue_sky | +0.09% | +0.21% | +0.15% |
+
+Gate: −0.53% to +0.61%, mean ≈ 0. The fps column of that frontier run is not used: the machine was busy and
+configs measured minutes apart differ by ±10% for identical work.
+
+### 10.2 Speed (`scripts/ab_matrix.py`: variants interleaved, 4 rounds, best wall time; CRF 30)
+
+Ratio to upstream behaviour (`METALAV1_GPU=0`); in brackets the change in bitstream size. `gate` = shipped default,
+`gate + HME` = exact GPU HME also enabled at these presets (`METALAV1_HME_MAX_PRESET=7`), `a` as above. The run was
+stopped after seven clips (the laptop was discharging on a 30 W charger); the remaining five were not measured.
+
+| Clip | Preset | Upstream fps | gate | gate + HME | `a` |
+|---|---|---:|---:|---:|---:|
+| park_joy | P6 | 73.6 | **1.117** (−1.7%) | 1.109 | 1.112 |
+| park_joy | P7 | 84.2 | **1.135** (−1.9%) | 1.130 | 1.131 |
+| ducks_take_off | P6 | 65.7 | **1.132** (−1.4%) | 1.137 | 1.120 |
+| ducks_take_off | P7 | 66.3 | **1.136** (−1.4%) | 1.107 | 1.115 |
+| crowd_run | P6 | 75.2 | **1.026** (−0.7%) | 1.039 | 1.012 |
+| crowd_run | P7 | 85.8 | **1.096** (−0.7%) | 1.087 | 1.084 |
+| pedestrian | P6 | 102.2 | 1.007 (+0.1%) | 1.003 | 0.990 |
+| pedestrian | P7 | 136.6 | 0.992 (+0.3%) | 0.979 | 1.017 |
+| rush_hour | P6 | 96.8 | 0.996 (0.0%) | 0.973 | 0.963 |
+| rush_hour | P7 | 142.9 | 0.994 (−0.1%) | 0.965 | 1.014 |
+| in_to_tree | P6 | 97.9 | 0.985 (0.0%) | 0.944 | 1.016 |
+| in_to_tree | P7 | 113.9 | 0.994 (0.0%) | 0.952 | 1.018 |
+| old_town_cross | P6 | 112.3 | 0.989 (0.0%) | 0.938 | 1.014 |
+
+- High-bitrate clips: **+3% to +14%** at a BD-rate change of −0.3% to +0.2%. Low-bitrate clips: 0.985–1.007, where
+  the gate keeps (almost) every picture on upstream behaviour; the ~1% is the Metal runtime's start-up on a
+  300-frame encode (2–3 s), not encoding speed.
+- Exact GPU HME at P6–P7 does not help on top (−4 to −6% on the low-bitrate clips, ±1–3% on the others); its
+  default stays at P≤5.
