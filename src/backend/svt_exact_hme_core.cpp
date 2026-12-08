@@ -51,6 +51,17 @@ using Clock = std::chrono::steady_clock;
 
 thread_local bool tl_in_planner = false;
 
+struct Frame;
+// Per-thread cache of the last frame looked up, valid while ExactHme::gen_ is unchanged (every
+// frames_ insert/erase bumps it), so ME threads do not serialise on the global map mutex.
+struct TlFrameCache {
+    const void*            owner = nullptr;
+    uint64_t               pic   = ~0ull;
+    uint64_t               gen   = ~0ull;
+    std::shared_ptr<Frame> f;
+};
+thread_local TlFrameCache tl_frame;
+
 bool same_key(const MetalAv1SadLoopJob& a, const MetalAv1SadLoopJob& b) {
     return a.src == b.src && a.ref == b.ref && a.src_stride == b.src_stride && a.ref_stride == b.ref_stride &&
            a.src_stride_raw == b.src_stride_raw && a.block_w == b.block_w && a.block_h == b.block_h &&
@@ -70,8 +81,12 @@ struct Frame {
     uint64_t picture_number = 0;
     uint32_t num_sbs        = 0;
 
-    std::mutex                          mtx;      // guards batches
+    std::mutex                          mtx;      // guards batches (writers and retire())
     std::vector<std::shared_ptr<Batch>> batches;  // stage 1, then stage 2 (if planned)
+    // Lock-free view of the first two batches for lookup(): written once (under mtx) before nslots
+    // publishes it; the Batch objects are owned by `batches` and never move.
+    Batch*                slot[2] = {nullptr, nullptr};
+    std::atomic<uint32_t> nslots{0};
 
     // Stage-2 planner. plan_mtx is held while the planner runs and its batch is launched (the launch
     // copies SVT planes, which must still be alive), and by release() to wait for that.
@@ -169,12 +184,16 @@ public:
             }
             if (frames_.size() >= kMaxFrames) evict_oldest_locked();
             frames_[pic] = f;
+            bump_gen_locked();
         }
         if (!build_batch(f, planes, num_planes, jobs, num_jobs, /*stage=*/0)) {
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 auto it = frames_.find(pic);
-                if (it != frames_.end() && it->second == f) frames_.erase(it);
+                if (it != frames_.end() && it->second == f) {
+                    frames_.erase(it);
+                    bump_gen_locked();
+                }
             }
             f->free_plan();
             return 0;
@@ -204,18 +223,14 @@ public:
             }
             if (frames_.size() >= kMaxFrames) evict_oldest_locked();
             frames_[pic] = f;
+            bump_gen_locked();
         }
         enqueue_plan(f);
         return 1;
     }
 
     int lookup(uint64_t pic, const MetalAv1SadLoopJob* key, uint64_t* best_sad, int16_t* x, int16_t* y) {
-        std::shared_ptr<Frame> f;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            auto it = frames_.find(pic);
-            if (it != frames_.end()) f = it->second;
-        }
+        const std::shared_ptr<Frame> f = find_frame(pic);
         const bool planner = tl_in_planner;
         auto miss = [&] {
             (planner ? plan_misses_ : misses_).fetch_add(1, std::memory_order_relaxed);
@@ -227,15 +242,9 @@ public:
             // measure prediction only.
             while (!f->plan_settled.load(std::memory_order_acquire) && !f->cancel) std::this_thread::yield();
         }
-        std::shared_ptr<Batch> batches[2];
-        size_t                 nb = 0;
-        {
-            std::lock_guard<std::mutex> lk(f->mtx);
-            for (const auto& b : f->batches)
-                if (nb < 2) batches[nb++] = b;
-        }
-        for (size_t bi = 0; bi < nb; ++bi) {
-            Batch& b = *batches[bi];
+        const uint32_t nb = f->nslots.load(std::memory_order_acquire);
+        for (uint32_t bi = 0; bi < nb; ++bi) {
+            Batch& b = *f->slot[bi];
             if (key->sb_index >= b.sb_jobs.size()) continue;
             for (uint32_t idx : b.sb_jobs[key->sb_index]) {
                 if (!same_key(b.jobs[idx], *key)) continue;
@@ -275,6 +284,7 @@ public:
             if (it == frames_.end()) return;
             f = it->second;
             frames_.erase(it);
+            bump_gen_locked();
         }
         retire(*f);
     }
@@ -461,6 +471,11 @@ private:
         {
             std::lock_guard<std::mutex> lk(f.mtx);
             f.batches.push_back(b);
+            const uint32_t n = f.nslots.load(std::memory_order_relaxed);
+            if (n < 2) {
+                f.slot[n] = b.get();
+                f.nslots.store(n + 1, std::memory_order_release);
+            }
         }
         if (plan_frame && plan_frame->plan_gate.fetch_add(1) == 1) enqueue_plan(plan_frame);
         jobs_submitted_[stage ? 1 : 0].fetch_add(gjobs.size(), std::memory_order_relaxed);
@@ -580,12 +595,28 @@ private:
             if (b->dev && !b->done.load()) b->dev->wait();
     }
 
+    void bump_gen_locked() { gen_.fetch_add(1, std::memory_order_release); }
+
+    std::shared_ptr<Frame> find_frame(uint64_t pic) {
+        TlFrameCache&  c = tl_frame;
+        const uint64_t g = gen_.load(std::memory_order_acquire);
+        if (c.owner == this && c.pic == pic && c.gen == g) return c.f;
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = frames_.find(pic);
+        c.f     = it != frames_.end() ? it->second : nullptr;
+        c.owner = this;
+        c.pic   = pic;
+        c.gen   = gen_.load(std::memory_order_relaxed);
+        return c.f;
+    }
+
     void evict_oldest_locked() {
         auto oldest = frames_.begin();
         for (auto it = frames_.begin(); it != frames_.end(); ++it)
             if (it->first < oldest->first) oldest = it;
         std::shared_ptr<Frame> f = oldest->second;
         frames_.erase(oldest);
+        bump_gen_locked();
         // Never block while holding mtx_ on a running planner: the planner calls lookup().
         f->cancel = 1;
         if (f->plan_mtx.try_lock()) {
@@ -607,6 +638,7 @@ private:
 
     std::mutex                                           mtx_;
     std::unordered_map<uint64_t, std::shared_ptr<Frame>> frames_;
+    std::atomic<uint64_t>                                gen_{0};  // bumped on every frames_ change
 
     std::mutex                         plan_q_mtx_;
     std::condition_variable            plan_cv_;
