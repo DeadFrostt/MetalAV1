@@ -102,6 +102,8 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
 | Exact TPL / LR / CDEF offload (7.3) | CDEF exact but slower (critical path, opt-in); LR not started (same critical-path problem); TPL not started (closed-loop over TPL's own recon, ~700 lines of SVT logic, ≤ 2% of P4 CPU) | together ≤ ~8% of P4 CPU → ≤ ~1.09x |
 | Re-measure frontier, publish | tooling ready: `scripts/bench_chip.sh` (A/B of every exact path, md5-checked) and `scripts/run_frontier_p7.sh` | — |
 
+| Exact CPU work in mode decision (7.4) | RDOQ with precomputed contexts enabled on Arm (NEON kernel added; default on) | measured 1.01–1.02x on its own; with exact HME 1.035–1.064x at P4, 1.02–1.03x at P6 (BENCHMARKS §8.5) |
+
 Both ceilings multiply to well under 1.5x: with exact HME on, mode decision is 75.6% of busy P4 CPU (BENCHMARKS
 §7.4). 1.5x at equal quality therefore needs mode-decision CPU time to drop as well — the profile's single hottest
 leaf is `svt_aom_quantize_inv_quantize` (18.3%), an exact (bitstream-neutral) CPU target — or a different quality
@@ -163,6 +165,27 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
   - Biggest CPU lever now: mode decision. Single hottest leaf is `svt_aom_quantize_inv_quantize` (18.3% of busy CPU
     at P4, top-of-stack) — worth an exact NEON/algorithmic pass before more GPU offload.
 
+- [x] 7.4a **What limits P4 on the M4 (2026-12-07, BENCHMARKS §8.1–8.4).** Measured with `tools/pe_time.c` (P/E
+  core time, instructions, cycles) and `METALAV1_PIPE_TRACE=1` + `scripts/pipe_trace.py` (picture-level pipeline
+  events). Findings: (1) the closed loop is a nearly serial chain of reference pictures — 16 of the 32 pictures of
+  a mini-GOP, each waiting for the previous one's reconstruction *and* entropy coding; only 2.0 pictures are in mode
+  decision on average. (2) A chain picture's mode decision is ~125 ms of P-core work on four P cores; the P cores
+  are ~87% busy, and an E core is worth 0.46 P cores on this code. (3) So the encoder is bound by P-core work in
+  mode decision of reference pictures. Removing E-core work (ME to the GPU) converts at about half its CPU share;
+  thread placement (QoS classes, wavefront width, more pictures in flight) is already within noise of what the
+  hardware allows; taking entropy coding off the chain has a +5% / +2% ceiling. Consequence for the plan: every
+  percent of mode-decision CPU removed from reference pictures is about a percent of fps, and that is where exact
+  work should go next (RDOQ is 13% of busy CPU and still branch-bound; coefficient cost estimation 4–5%).
+- [x] 7.4b **RDOQ with precomputed contexts on Arm.** `svt_av1_optimize_b()` has a faster path that SVT-AV1 builds
+  for x86 only (`SVT_X86_ONLY_KERNEL_PATHS`), because the context kernel it needs had no Arm version. Added
+  `svt_av1_get_nz_map_contexts_2d_rows_neon` (ASM_NEON/encodetxb_neon.c, `METALAV1_ENABLE`-guarded) and enabled the
+  path on Arm (`METALAV1_RDOQ_NZ_CTX=0` to disable). Byte-identical encodes (40/40 pairs across P2–P10, 8/10-bit,
+  CRF 20/40), CTest `metalav1_rdoq_ctx_exact` (4.0 M contexts, 0 mismatches), +1–2% fps, −1.2 to −1.6% cycles.
+  The other five x86-only paths (MDS0 source-variance context, full-pel window variance, temporal-filter source
+  variance, fused TPL 16x16 N4 residual transform, grouped deblocking edges) need kernels that exist only for
+  AVX-512 / AVX2 and sit in small parts of the profile (all variance kernels ~2.4% of busy CPU, deblocking ~1%,
+  TPL ~2%); not ported.
+
 ## Phase 6 — "Fastest AV1 on Apple Silicon": Frontier Measurement + GPU-Resident Fast Lane [PAUSED 2026-12-05]
 
 Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tier) and **1.5–2x over P4 at matched BD-rate** (quality tier). 50x over P4 at equal quality is physically out of reach on M4 (~0.44 ms/frame incl. entropy coding) and will not be claimed.
@@ -195,6 +218,10 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
 0. **Single-process SVT-AV1 fast-preset ceiling (~190–200 fps 1080p on M4):** at P10/P12 only 4.4–7.3 of 10 cores are busy (content dependent); GOP-aligned multi-instance chunking recovers up to 1.82x on long low-motion clips.
 1. **Metal Command Buffer Latency (~40–150 µs):** Rules out per-block or per-SB synchronous GPU calls; requires frame-level or multi-frame batching.
 2. **Strong ARM NEON + DotProd Baseline:** Apple M4's 4 P-cores + 6 E-cores with `udot` achieve very high single-frame SAD throughput; GPU advantage scales strongly with search area size (`R >= 8`), multi-reference batching, 4K resolution, and 10-bit pixel depth (where NEON lacks `udot`).
+3a. **P-core-bound reference chain at P4 (2026-12-07, BENCHMARKS §8):** half of all pictures form a serial chain
+   (start → mode decision → loop filters → entropy coding → next picture), mode decision of one picture keeps ~4
+   threads busy, and four P cores do two thirds of all instructions. Idle E cores and idle picture slots do not
+   translate into fps.
 3. **Mode Decision Dominance (62–69%; 75.6% of busy CPU at P4 once exact HME is on, 2026-12-06):** Pure open-loop ME offload alone cannot hit 2–3x end-to-end speedup; Phase 3–4 multi-stage offload + MD guidance is essential.
 4. **Toolchain Pitfall on macOS:** If Nix/Homebrew GCC appears ahead of `/usr/bin/clang` on `PATH`, CMake picks GCC, which cannot compile Objective-C++ Metal frameworks (`-fobjc-arc`, `<Metal/Metal.h>`). Always configure MetalAV1 with `/usr/bin/clang` and `/usr/bin/clang++`.
 
@@ -213,6 +240,21 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
   never had results in time. Kept opt-in (`METALAV1_CDEF_EXACT=1`) as a verified building block. Lesson: offload
   lookahead-side work (ME, TF, TPL) or work that overlaps the encode, not the post-MD filter chain
   (deblock → CDEF → restoration), unless the reference chain is restructured.
+- **Critical-path-aware thread QoS (2026-12-07, BENCHMARKS §8.3):** raising a worker to user-interactive while it
+  works on a reference picture (mode decision, loop filters, entropy coding) and lowering it to utility / default
+  otherwise: ≤ 2%, inside the noise. Background QoS for non-reference work: 8–20% slower (throttled, P cores idle).
+  macOS 27 runs every QoS class on free P cores; the class only shifts the shares under contention by ~10 points.
+- **Capping the wavefront of reference pictures at the number of P cores (2026-12-07):** 4 / 5 / 6 rows in work,
+  with the QoS scheme above. The P-core share of their mode decision rose from 0.72 to 0.85–0.88, the wall time did
+  not change (35–40 ms at layers 3/4): the picture needs ~125 ms of P-core work either way.
+- **More pictures in flight at P4 (`--lp 5`, `--lp 6`):** identical bitstream, 0–3% slower.
+- **Taking entropy coding off the reference chain (not implemented, 2026-12-07):** dependents wait for a
+  reference's entropy coding only for its frame-end CDFs, which depend on mode decision output alone (CDEF strengths
+  are literals, only the three loop-restoration CDFs depend on the filters), so a context-only pass could publish
+  them early. Oracle (start dependents at reconstruction, stale contexts): +5.5% on park_joy, +2% on pedestrian at
+  P4 before the cost of the extra pass (BENCHMARKS §8.4). Too little for a second entropy pass in the core loop.
+- **Branch-free rewrite of RDOQ's level-0/1 step for Apple Clang (2026-12-07):** cycles within noise of the
+  unmodified code; not kept.
 - **Large threadgroup tiles for the HME SAD kernel:** 12–20 KB staged tiles ran 2–3x slower than 6–8 KB (one
   threadgroup per GPU core); kept 6 KB tiles with column strips for wide windows.
 

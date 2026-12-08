@@ -574,3 +574,148 @@ Speedups are fps vs CPU-only SVT-AV1 on the same machine (pedestrian–park_joy 
 "identical" in the report's Bitstreams column. What to look for: on chips with more GPU cores the `gpu not ready`
 counters should fall and the level-1 / async columns gain; on M1 (no `i8mm`, older GPU) the CPU baseline is slower,
 which favours the offload. Please attach the whole `build/bench_chip/<timestamp>/` directory to issue #3.
+
+---
+
+## Phase 8 — Where a P4 encode's time goes on an M4: P/E cores and the reference chain (2026-12-07)
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1, Apple clang 21.0.0, `build/metalav1` Release + ThinLTO (no PGO),
+buffered input, branch `gpu-exact-me-l1-and-offloads` (e35beec + working tree). Clip unless noted: `park_joy` 1080p,
+250 frames, P4, CRF 30. The desktop was in normal use (run-to-run wall noise ±3–5%), so CPU work is compared by
+retired cycles, which repeat to ~1%.
+
+Tools added for this section:
+- `tools/pe_time.c` — runs a command and reports wall time, P-core and E-core CPU time, instructions and cycles
+  (`proc_pid_rusage`, `RUSAGE_INFO_V6`).
+- `METALAV1_PIPE_TRACE=1` + `scripts/pipe_trace.py` — one line per picture-level pipeline event (picture manager
+  start, mode decision begin/end and every mode decision task with the CPU it ended on, DLF/CDEF/restoration end,
+  entropy coding begin/end, packetization). Off by default; bitstream unchanged with it on.
+
+### 8.1 P-core / E-core accounting
+
+| Config | Wall (s) | CPU (s) | P-core time (s) / cores busy | E-core time (s) / cores busy | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU-only (`METALAV1_GPU=0`) | 6.06–6.27 | 47.4–48.5 | 21.4–21.6 / 3.45–3.54 of 4 | 26.0–27.0 / 4.2–4.3 of 6 | 590 G | 157–160 G |
+| + exact GPU HME (L0) | 5.81–5.82 | 43.4 | 20.0–20.2 / 3.44–3.47 | 23.3–23.4 / 4.0 | 502–503 G | 144 G |
+
+- Per core type (`pe_time`, CPU-only run): P cores 384 G instructions in 84.5 G cycles (3.9 GHz average, IPC 4.55),
+  E cores 208 G instructions in 70.9 G cycles (2.8 GHz, IPC 2.94). 54% of the CPU time is spent on E cores, but
+  they retire 35% of the instructions: one E core does 0.46x the work of a P core on this code.
+- The P cores are ~87% busy, the E cores ~72%.
+- Exact GPU HME removes 15% of the instructions and 8.5% of the cycles, almost all of it E-core time (−2.7 s E,
+  −1.3 s P), and wall time improves 4%: taking work off the E cores is worth about half as much as its CPU share.
+- `--lp 5` / `--lp 6` (16 / 20 pictures and mode decision threads in flight instead of 12): 6.28–6.52 s vs
+  6.23–6.35 s, identical bitstream. More pictures in flight do not help at P4 either (BENCHMARKS §6.7 measured
+  P8–P12).
+
+### 8.2 The reference chain (`METALAV1_PIPE_TRACE`)
+
+Medians per temporal layer, CPU-only, ms. `md` = wall time of mode decision, `md thr` = thread time in mode
+decision tasks, `par` = their ratio, `P` = share of that thread time on P cores, `total` = picture manager start →
+packetization.
+
+| Layer | Pictures | md | md thr | par | P | DLF | CDEF | rest | EC | total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 9 | 102.6 | 468.8 | 4.6 | 0.75 | 9.3 | 4.2 | 2.5 | 16.4 | 137.3 |
+| 1 | 10 | 42.2 | 184.6 | 4.4 | 0.71 | 0.0 | 3.4 | 2.1 | 12.9 | 73.6 |
+| 2 | 18 | 45.0 | 175.6 | 3.9 | 0.74 | 0.0 | 3.3 | 2.5 | 10.6 | 69.4 |
+| 3 | 36 | 37.2 | 165.0 | 4.4 | 0.72 | 0.0 | 2.9 | 2.3 | 9.7 | 55.8 |
+| 4 | 64 | 38.0 | 138.9 | 3.7 | 0.66 | 0.0 | 2.9 | 2.5 | 7.1 | 53.2 |
+| 5 (not referenced) | 112 | 32.5 | 86.3 | 2.7 | 0.58 | 0.0 | 0.1 | 0.0 | 4.1 | 39.1 |
+
+- Time-weighted, only **2.6 pictures are in flight and 2.0 in mode decision** (12 slots available); for 15% of the
+  time no picture is in mode decision at all, for 23% exactly one.
+- Reason: the reference pictures of a mini-GOP form a nearly serial chain. A picture is started when all its
+  references are reconstructed **and** entropy coded (it inherits the entropy contexts of its primary reference,
+  `frame_end_cdf_update_mode`), and in the trace every layer-3 and layer-4 picture starts at the moment the previous
+  picture of its own layer is packetized. Timeline of one mini-GOP: layer-4 picture 98 is packetized at 2276.4 ms →
+  pictures 97, 99 (layer 5) and 102 (layer 4) start at 2276.4 ms; 102 is packetized at 2353.8 ms → 101, 103, 106
+  start at 2353.9 ms; and so on. 16 of the 32 pictures of a mini-GOP are on that chain.
+- A chain picture's latency is mode decision (~70%), entropy coding (13–17%, one thread, runs after the loop
+  filters) and the loop filters (~10%).
+- Mode decision of one picture keeps only ~4 threads busy, although the superblock wavefront of a 1080p picture
+  (30×17 superblocks, top-right dependency) allows ~8 with equal superblock costs: with rows on both core types the
+  wavefront advances at the pace of its slowest row.
+
+### 8.3 Scheduling experiments (all bit-identical to the baseline; none kept)
+
+Wall time, same clip and settings, 2–3 interleaved runs each; baseline 6.03–6.43 s across these sessions.
+
+| Experiment | Wall (s) | Baseline in the same session (s) | Note |
+|---|---:|---:|---|
+| Per-stage QoS off (`METALAV1_QOS=0`) | 6.41 | 6.27 | noise |
+| Per-task QoS: user-interactive while a thread works on a reference picture (MD, filters, EC), utility / default / user-initiated otherwise | 6.03–6.08 | 6.18–6.43 | ≤ 2%, inside the noise; P share of layer-5 MD 0.58 → 0.45, reference pictures 0.72 → 0.69–0.78 |
+| Same, background QoS for non-reference work | 6.70–7.64 | 6.10–6.52 | slower: P cores only 2.7 busy, background threads are throttled |
+| Per-task QoS + at most 4 / 5 / 6 wavefront rows of a reference picture in work | 6.15–6.31 / 6.08–6.17 / 5.97–6.20 | 6.08–6.18 | P share of reference-picture MD 0.72 → 0.85–0.88, MD wall time unchanged (38–40 ms at layer 3/4) |
+
+`pthread_cpu_number_np()` shows that macOS 27 runs threads of every QoS class, background included, on P cores when
+they are free; the class only decides who keeps a P core under contention, and that shifts the shares by ~10 points,
+not enough to change a picture's latency. With 4 rows on P cores a layer-3 picture still needs 35–40 ms: its mode
+decision is ~125 ms of P-core work, i.e. ≥ 31 ms on four P cores. The reference chain is bound by P-core work, not
+by thread placement.
+
+### 8.4 Upper bounds for restructuring the chain (diagnostic builds, not bit-exact, removed again)
+
+| Oracle | park_joy P4 wall (s) | pedestrian P4 wall (s, 375 f) | Reading |
+|---|---:|---:|---|
+| Baseline, CPU-only | 6.20–6.39 | 5.97–6.22 | |
+| Dependent pictures start when the reference's reconstruction is ready, without waiting for its entropy coding (stale contexts, undecodable stream) | 5.87–5.99 (**+5.5%**) | 5.86–6.07 (+2%) | ceiling for taking entropy coding off the chain |
+| Exact GPU HME | 5.85–5.92 | 5.90–5.93 | |
+| Exact GPU HME + the same oracle | 5.48–5.71 (+5% over HME) | 5.87 (+1%) | |
+| `frame_end_cdf_update_mode = 0` (no context inheritance at all) | 6.43–6.48 (slower) | — | 16% more CPU work, mode decision per picture slower once more pictures overlap |
+
+Taking entropy coding off the chain exactly is possible (the frame-end contexts depend only on mode decision
+output, except the three loop-restoration CDFs; CDEF strengths are coded as literals), but it needs a second,
+context-only entropy pass per reference picture, and the ceiling above is before that cost. Not implemented.
+
+### 8.5 RDOQ with precomputed contexts on Arm (`svt_av1_get_nz_map_contexts_2d_rows_neon`) — kept, default on
+
+SVT-AV1 v4.3.1 compiles six code paths only for x86 (`SVT_X86_ONLY_KERNEL_PATHS`) because the kernels they are
+built around have no Arm SIMD version. The largest is in RDOQ (`svt_av1_optimize_b`, inlined into
+`svt_aom_quantize_inv_quantize`: 13–14% of busy CPU at P4, the hottest function of the encoder): on x86 the
+`TX_CLASS_2D` coefficient contexts are computed once per block by an AVX2 kernel and then read from a table,
+refreshed where a level changes; on Arm every coefficient recomputes its context from five neighbouring levels.
+MetalAV1 adds the NEON kernel (built from the helpers of the existing `svt_av1_get_nz_map_contexts_neon`) and
+enables the path on Arm; `METALAV1_RDOQ_NZ_CTX=0` selects the old path.
+
+Correctness: `metalav1_rdoq_ctx_exact` (CTest): 4,024,000 contexts over all 19 transform sizes, every row count,
+level patterns from all-zero to saturated, NEON vs SVT's C kernel, 0 mismatches. Encodes with the path on and off
+are byte-identical for 40 of 40 pairs (pedestrian, park_joy, synthetic 10-bit, motion; P2/P4/P6/P8/P10; CRF 20 and
+40) and in every run below.
+
+CPU work, park_joy P4 250 f (`tools/pe_time`): 592.9 G → 584.4 G instructions (−1.4%), 160.4 G → 158.5 G cycles
+(−1.2%) in back-to-back runs; −2% to −3% cycles in a later, noisier session.
+
+End to end, `scripts/ab_encoders.py`, 5 interleaved runs (P2: 3 runs, 96 frames), 250 frames, CRF 30, same binary;
+`cpu` = `METALAV1_GPU=0 METALAV1_RDOQ_NZ_CTX=0`, `hme` = exact GPU HME (`METALAV1_ME_EXACT=1 METALAV1_HME_L1=0`):
+
+| Clip | Preset | cpu fps | cpu + RDOQ path | hme | hme + RDOQ path | Bitstream |
+|---|---|---:|---:|---:|---:|---|
+| park_joy | P2 | 8.8 | 8.9 (1.007x) | — | — | identical (md5 0936a526) |
+| park_joy | P4 | 41.8 | 42.7 (1.023x) | 44.3 (1.060x) | **44.5 (1.064x)** | identical (md5 c91a8dfe) |
+| park_joy | P6 | 74.6 | 75.9 (1.018x) | 75.6 (1.013x) | **77.0 (1.033x)** | identical (md5 5619ef04) |
+| pedestrian | P4 | 64.2 | 64.8 (1.009x) | 66.2 (1.032x) | **66.4 (1.035x)** | identical (md5 4c7dee86) |
+| pedestrian | P6 | 101.6 | 103.0 (1.014x) | 103.1 (1.015x) | **103.7 (1.021x)** | identical (md5 0f2744c4) |
+
+The RDOQ path is worth 1–2% on its own. The `hme` columns also re-measure exact GPU HME with the lock-free result
+lookup (`svt_exact_hme_core.cpp`): 1.03–1.06x at P4 and now positive at P6 (was 0.99x in §7.3; a run of
+`scripts/bench_chip.sh` earlier the same day, before that change and under heavier background load, had it at
+0.85–0.97x).
+
+Tried on top and not kept: writing the level-0/1 branch of `update_coeff_simple()` so that Apple Clang emits one
+straight-line sequence for zero and one coefficients (it otherwise branches on the coefficient being zero, and after
+that on |level| ≤ 1): cycles within run-to-run noise of the unmodified code (157.2–159.5 G vs 158.4–158.6 G).
+
+### 8.6 Stack of the exact paths with ThinLTO + PGO (`scripts/build_pgo.sh`, profile retrained on this tree)
+
+P4, 250 frames, CRF 30, 5 interleaved runs; baseline `cpu` = `build/metalav1` (no PGO), `METALAV1_GPU=0`,
+`METALAV1_RDOQ_NZ_CTX=0`. All ten variants' bitstreams are identical per clip (md5 c91a8dfe / 4c7dee86).
+
+| Clip | cpu | PGO cpu | PGO + RDOQ path | PGO + RDOQ path + exact GPU HME | no PGO: RDOQ path + exact GPU HME |
+|---|---:|---:|---:|---:|---:|
+| park_joy | 42.7 | 43.0 (1.006x) | 44.3 (1.037x) | **45.5 (1.064x)** | 43.9 (1.027x) |
+| pedestrian | 62.9 | 63.5 (1.011x) | 63.8 (1.015x) | **66.2 (1.054x)** | 65.3 (1.039x) |
+
+Everything bit-exact that exists today adds up to **1.05–1.06x at P4** on this machine. Individual runs vary by ±3%
+(e.g. the no-PGO HME + RDOQ column is 1.064x / 1.035x in §8.5 and 1.027x / 1.039x here), so differences of 1–2%
+between columns are at the resolution limit of five runs.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end check for the exact GPU offloads: every encode with exact GPU HME (METALAV1_ME_EXACT=1),
 # and with exact HME + the opt-in exact GPU CDEF search (METALAV1_CDEF_EXACT=1), must be
-# byte-identical to the CPU-only encode (METALAV1_GPU=0) of the same input and options.
+# byte-identical to the CPU-only encode (METALAV1_GPU=0) of the same input and options; so must the
+# CPU-only encode with the Arm RDOQ context path switched off (METALAV1_RDOQ_NZ_CTX=0).
 # Usage: scripts/verify_exact_me.sh [encoder] ; exits 77 (skip) without test clips.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +23,14 @@ for clip in "${CLIPS[@]}"; do
       echo "ok   $(basename "$clip") P$preset HME ($hits; $l1)"
     else
       echo "FAIL $(basename "$clip") P$preset: exact-GPU HME bitstream differs from CPU-only"; fail=1
+    fi
+    # The Arm RDOQ path with precomputed contexts (default on) must not change the bitstream either.
+    METALAV1_GPU=0 METALAV1_RDOQ_NZ_CTX=0 "$ENC" -i "$clip" -b "$TMP/cpu_rdoq_ref.ivf" --preset "$preset" --crf 32 -n 24 \
+      >/dev/null 2>&1
+    if cmp -s "$TMP/cpu.ivf" "$TMP/cpu_rdoq_ref.ivf"; then
+      echo "ok   $(basename "$clip") P$preset RDOQ context path on == off"
+    else
+      echo "FAIL $(basename "$clip") P$preset: RDOQ context path changes the bitstream"; fail=1
     fi
     METALAV1_ME_EXACT=1 METALAV1_CDEF_EXACT=1 METALAV1_STATS=1 "$ENC" -i "$clip" -b "$TMP/gpu_cdef.ivf" --preset "$preset" \
       --crf 32 -n 24 >/dev/null 2>"$TMP/gpu_cdef.log"
