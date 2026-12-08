@@ -758,7 +758,7 @@ for its references' reconstruction. This changes the bitstream, so it is scored 
 (`scripts/run_frontier_p9.sh`, `scripts/frontier.py`): 4 CRFs (24/30/36/42), one timed encode per CRF run alone,
 fps = frames / wall clock from process start, BD-rate vs SVT P8, **equal-quality speedup** = fps / SVT's fps
 interpolated along its own P5–P13 curve (CPU-only, inheritance on, i.e. upstream behaviour) at the same BD PSNR-Y.
-Every one of the 344 bitstreams decodes with standalone `dav1d` to the exact frame count.
+Every one of the 288 bitstreams behind the table decodes with standalone `dav1d` to the exact frame count.
 
 `a` = inheritance off, CPU-only. `b` = inheritance off + Metal ME lane (`METALAV1_ME_EXACT=0`, brain off).
 `c` = inheritance off + exact GPU HME. Cells: fps / BD PSNR-Y / equal-quality speedup (— where the point lies
