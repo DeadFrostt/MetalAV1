@@ -199,9 +199,12 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
   **Gate at P6–P7 (2026-12-08, BENCHMARKS §10):** per picture, inheritance off iff its mean 64x64 ME distortion ≥
   11000 + 750 × (CRF − 24) (deterministic: the picture's own lookahead statistics; CRF mode, 8-bit). Default on
   with the GPU. Measured: +3% to +14% fps on high-bitrate clips (park_joy, ducks_take_off, crowd_run), 0.985–1.007
-  on low-bitrate clips, BD-rate −0.5% to +0.6% over 12 clips. The threshold is fitted on those 12 clips (not held
-  out), and the speed table covers 7 of them. Open: validate on unseen clips and at other resolutions / 10-bit;
-  consider gating P8+ the same way to save the ≤ 1% BD-rate on low-bitrate content.
+  on low-bitrate clips, BD-rate −0.5% to +0.6% over the 12 clips the threshold was fitted on. Four held-out clips
+  (§10.3): fires on one (+3–4% fps, +0.4% BD), keeps upstream behaviour on three (0.98–1.00, |BD| ≤ 0.3%), and
+  avoids a +3.6% BD loss that forcing inheritance off causes on snow_mnt. Open: (1) the always-off default at P8
+  loses 2.8% BD-rate on snow_mnt (§10.4) and ME distortion cannot separate it from clips that gain — needs a
+  better deterministic predictor of bits per frame (e.g. TPL statistics); (2) other resolutions and 10-bit;
+  (3) skip the Metal runtime start-up when a preset uses no GPU stage (0–2% on short encodes).
 - [ ] 7.6 **Status against the 20x goal (2026-12-08).** Fastest measured: 284–490 fps 1080p at P12 quality, 5–8x
   SVT P4's fps. A GPU-resident encode pass is bounded by entropy coding + loop filters on the CPU (~700–900 fps on
   park_joy if the GPU were free) and by GPU time of the same order as the CPU path it replaces (BENCHMARKS §9.3);

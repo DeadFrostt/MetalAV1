@@ -876,8 +876,8 @@ configs measured minutes apart differ by ±10% for identical work.
 ### 10.2 Speed (`scripts/ab_matrix.py`: variants interleaved, 4 rounds, best wall time; CRF 30)
 
 Ratio to upstream behaviour (`METALAV1_GPU=0`); in brackets the change in bitstream size. `gate` = shipped default,
-`gate + HME` = exact GPU HME also enabled at these presets (`METALAV1_HME_MAX_PRESET=7`), `a` as above. The run was
-stopped after seven clips (the laptop was discharging on a 30 W charger); the remaining five were not measured.
+`gate + HME` = exact GPU HME also enabled at these presets (`METALAV1_HME_MAX_PRESET=7`), `a` as above. The first
+run was stopped after seven clips (the laptop was discharging on a 30 W charger); the other five are in §10.3.
 
 | Clip | Preset | Upstream fps | gate | gate + HME | `a` |
 |---|---|---:|---:|---:|---:|
@@ -900,3 +900,45 @@ stopped after seven clips (the laptop was discharging on a 30 W charger); the re
   300-frame encode (2–3 s), not encoding speed.
 - Exact GPU HME at P6–P7 does not help on top (−4 to −6% on the low-bitrate clips, ±1–3% on the others); its
   default stays at P≤5.
+
+### 10.3 Remaining clips and four held-out clips (100 W charger; same protocol as §10.2, `gate` and `a` only)
+
+Held-out = never used for the threshold: `aspen`, `red_kayak`, `snow_mnt`, `touchdown_pass` (Xiph 1080p 29.97 fps
+4:2:2 sources, first 220 frames converted to 4:2:0 with ffmpeg). BD = BD PSNR-Y of the gated default against SVT at
+the same preset (4 CRFs, `dav1d` PASS); "=" = bitstream identical to upstream at CRF 30.
+
+| Clip | | P6 gate | P7 gate | P6 `a` | P7 `a` | BD P6 gate / `a` | BD P7 gate |
+|---|---|---:|---:|---:|---:|---:|---:|
+| riverbed | fitted | **1.045** | **1.038** | 1.042 | 1.036 | (§10.1) | |
+| station2 | fitted | 0.999 = | 0.979 = | 0.990 | 0.983 | | |
+| sunflower | fitted | 1.015 | 0.990 | 1.018 | 1.001 | | |
+| tractor | fitted | 0.996 | 1.008 | 1.015 | 1.034 | | |
+| blue_sky | fitted | 0.988 | 0.988 | 1.013 | 1.006 | | |
+| old_town_cross | fitted | 0.989 | 1.002 | 1.017 | 1.044 | | |
+| aspen | **held out** | 0.983 | 1.002 | 0.998 | 1.015 | +0.07% / +0.42% | +0.09% |
+| red_kayak | **held out** | **1.037** | **1.033** | 1.031 | 1.043 | +0.38% / +0.49% | +0.32% |
+| snow_mnt | **held out** | 0.982 | 0.991 | 1.016 | 1.053 | +0.10% / **+3.62%** | 0.00% |
+| touchdown_pass | **held out** | 0.999 | 0.996 | 1.009 | 1.015 | −0.11% / −1.29% | −0.30% |
+
+- On the held-out clips the gate fires on one (red_kayak, ME distortion ~29.5k): +3–4% fps for +0.3–0.4% BD-rate.
+  On the other three it keeps upstream behaviour: 0.98–1.00 (start-up of the Metal runtime on a 2 s encode; the
+  station2 rows show the same 0–2% with byte-identical output) at |BD| ≤ 0.3%.
+- It avoids a real loss: forcing inheritance off on snow_mnt costs +3.6% BD-rate at P6. It also passes up small
+  gains (`a` is +1–5% faster on several low-bitrate clips at P7, and better in BD-rate on touchdown_pass).
+- Net for P6–P7 over 16 clips: +3% to +14% on the five clips where the gate fires, −2% to +1.5% elsewhere.
+
+### 10.4 The always-off default at P8–P12 on the held-out clips
+
+Shipped defaults (inheritance off + Metal ME) against SVT at the same preset; single timed run per CRF (fps ±5%).
+
+| Clip | P8 fps ratio / BD | P10 fps ratio / BD | P12 fps ratio / BD |
+|---|---:|---:|---:|
+| aspen | 1.03 / −0.65% | 1.00 / −2.1% | 0.97 / −3.6% |
+| red_kayak | 1.09 / +0.11% | 1.07 / +0.8% | 1.08 / +0.8% |
+| snow_mnt | 0.99 / **+2.76%** | 0.95 / +0.1% | 0.99 / −0.3% |
+| touchdown_pass | 1.04 / −3.0% | 1.04 / −0.9% | 1.06 / −1.8% |
+
+(BD columns at P10/P12 are differences of two BD-rates against SVT P8.) Three of four are neutral to positive; on
+snow_mnt (static, grainy, 59–746 kbit per frame between CRF 42 and 24) P8 loses 2.8% BD-rate for no speed. Gating P8
+with the P6–P7 rule removes that loss (−0.05%) but its ME-distortion predictor cannot tell snow_mnt (10.9k) from
+touchdown_pass (11.4k) or pedestrian (9.6k), which gain; a better predictor of bits per frame is the open item.
