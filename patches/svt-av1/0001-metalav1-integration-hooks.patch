@@ -877,6 +877,57 @@ index c891fe6..071ef47 100644
  }
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
  static void build_intra_predictors_high(const MacroBlockD* xd,
+diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
+index 64e9f51..d26ec0d 100644
+--- a/Source/Lib/Codec/enc_mode_config.c
++++ b/Source/Lib/Codec/enc_mode_config.c
+@@ -2046,6 +2046,34 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
+ Input   : encoder mode and tune
+ Output  : Multi-Processes signal(s)
+ ******************************************************/
++#ifdef METALAV1_ENABLE
++#include "metalav1/svt_me_bridge.h"
++// Entropy-context inheritance across frames (frame_end_cdf_update_mode). With it on, a picture starts from the
++// final CDFs of its primary reference frame, so it cannot start before that reference has been entropy coded:
++// entropy coding (one thread per picture) then sits on the reference chain. At fast presets that is what limits
++// the encoder on high-bitrate content (docs/BENCHMARKS.md section 9), and starting every frame from the default
++// CDFs instead costs well under 1% BD-rate there. Not bit-exact with upstream, hence scored on the frontier.
++// METALAV1_CDF_INHERIT=1 / 0 forces it on / off; default: off from METALAV1_CDF_INHERIT_OFF_PRESET (8) up when
++// the Metal pipeline is active. METALAV1_GPU=0 (or no usable GPU) and METALAV1_ME_EXACT=1 keep upstream behaviour
++// at every preset.
++static uint8_t metalav1_cdf_inherit(EncMode enc_mode) {
++    static int forced = -2; // -2 = not read yet, -1 = preset default
++    static int off_preset;
++    if (forced == -2) {
++        const char* p = getenv("METALAV1_CDF_INHERIT_OFF_PRESET");
++        off_preset    = p ? atoi(p) : 8;
++        const char* e = getenv("METALAV1_CDF_INHERIT");
++        const char* x = getenv("METALAV1_ME_EXACT");
++        // METALAV1_ME_EXACT=1 asks for encodes identical to CPU-only SVT-AV1, which inherits.
++        forced = e ? (atoi(e) != 0) : (x && atoi(x) != 0) ? 1 : -1;
++    }
++    if (forced >= 0) {
++        return (uint8_t)forced;
++    }
++    return (metalav1_svt_is_enabled() && (int)enc_mode >= off_preset) ? 0 : 1;
++}
++#endif
++
+ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureParentControlSet* pcs) {
+     FrameHeader*          frm_hdr           = &pcs->frm_hdr;
+     EncMode               enc_mode          = SVT_ENC_MODE(pcs->enc_mode);
+@@ -2220,7 +2248,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
+     // Set frame end cdf update mode      Settings
+     // 0                                     OFF
+     // 1                                     ON
++#ifdef METALAV1_ENABLE
++    pcs->frame_end_cdf_update_mode = metalav1_cdf_inherit(pcs->enc_mode);
++#else
+     pcs->frame_end_cdf_update_mode = 1;
++#endif
+ 
+     //User accessible setting for forcing different levels of
+     //high bit depth mode decision; also has a check to make sure
 diff --git a/Source/Lib/Codec/full_loop.c b/Source/Lib/Codec/full_loop.c
 index af34d10..7480ed9 100644
 --- a/Source/Lib/Codec/full_loop.c

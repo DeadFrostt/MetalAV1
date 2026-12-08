@@ -255,8 +255,18 @@ public:
 
     void configure(int enc_mode) {
         ensure_initialized();
-        // Fast presets: brain off by default (measured 3-5% slower at P10/P12); env always wins.
-        preset_brain_off_.store(!brain_env_set_ && enc_mode >= 10, std::memory_order_release);
+        // Fast presets (>= 8): once entropy-context inheritance is off (metalav1_cdf_inherit() in SVT's
+        // enc_mode_config.c) the encoder is CPU-bound instead of waiting on entropy coding, and the Metal
+        // ME lane becomes a net win (BENCHMARKS section 9), so it is the default there. The brain stays
+        // off (measured 3-5% slower at P10/P12). Environment variables always win.
+        const char* env_inh = std::getenv("METALAV1_CDF_INHERIT");
+        const char* env_off = std::getenv("METALAV1_CDF_INHERIT_OFF_PRESET");
+        const int   off_preset  = env_off ? std::atoi(env_off) : 8;
+        const bool  inherit_off = env_inh ? std::atoi(env_inh) == 0
+                                          : (enabled_.load(std::memory_order_acquire) && !me_exact_env_set_ &&
+                                             enc_mode >= off_preset);
+        if (!me_exact_env_set_ && enc_mode >= 8 && inherit_off) approx_me_ = true;
+        preset_brain_off_.store(!brain_env_set_ && enc_mode >= 8, std::memory_order_release);
         metalav1_hme_configure(enc_mode);
     }
 
@@ -925,6 +935,7 @@ private:
             }
 
             if (const char* env_ex = std::getenv("METALAV1_ME_EXACT")) {
+                me_exact_env_set_ = true;
                 approx_me_ = std::atoi(env_ex) == 0;
             }
             if (const char* env_br = std::getenv("METALAV1_BRAIN")) {
@@ -1226,6 +1237,7 @@ private:
     std::atomic<bool>                                    vt_me_enabled_{false};
     std::atomic<int>                                     brain_level_{0};
     bool                                                 approx_me_ = false;  // METALAV1_ME_EXACT=0
+    bool                                                 me_exact_env_set_ = false;
     std::atomic<uint32_t>                                brain_mask_{0x27u};
     id<MTLDevice>                                        device_    = nil;
     id<MTLLibrary>                                       library_   = nil;

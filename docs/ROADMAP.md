@@ -102,6 +102,7 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
 | Exact TPL / LR / CDEF offload (7.3) | CDEF exact but slower (critical path, opt-in); LR not started (same critical-path problem); TPL not started (closed-loop over TPL's own recon, ~700 lines of SVT logic, ≤ 2% of P4 CPU) | together ≤ ~8% of P4 CPU → ≤ ~1.09x |
 | Re-measure frontier, publish | tooling ready: `scripts/bench_chip.sh` (A/B of every exact path, md5-checked) and `scripts/run_frontier_p7.sh` | — |
 
+| Fast presets (7.5) | entropy-context inheritance off + Metal ME lane, default from P8 | equal-quality 1.15–1.28x on high-bitrate clips, 0.97–1.07x on low-bitrate clips at P8–P12 (BENCHMARKS §9.2) |
 | Exact CPU work in mode decision (7.4) | RDOQ with precomputed contexts enabled on Arm (NEON kernel added; default on) | measured 1.01–1.02x on its own; with exact HME 1.035–1.064x at P4, 1.02–1.03x at P6 (BENCHMARKS §8.5) |
 
 Both ceilings multiply to well under 1.5x: with exact HME on, mode decision is 75.6% of busy P4 CPU (BENCHMARKS
@@ -186,6 +187,22 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
   AVX-512 / AVX2 and sit in small parts of the profile (all variance kernels ~2.4% of busy CPU, deblocking ~1%,
   TPL ~2%); not ported.
 
+- [x] 7.5 **Fast presets: entropy coding off the reference chain (2026-12-08, BENCHMARKS §9).** At P8–P12 on
+  high-bitrate content a reference picture's single-threaded entropy coding takes longer than its mode decision
+  (15 ms vs 11 ms at layer 0, park_joy P12), and dependents wait for it only to inherit its final CDFs. Starting
+  every frame from the default CDFs (`METALAV1_CDF_INHERIT=0`, i.e. `frame_end_cdf_update_mode = 0`) costs −0.4% to
+  +1.0% BD-rate and removes that wait; the pipeline is then CPU-bound and the Metal ME lane, neutral before, pays.
+  Measured at equal quality against SVT's own P5–P13 curve, four clips (two held out), all streams `dav1d` PASS:
+  **1.18x–1.28x at P8, 1.15x–1.25x at P10–P12 on high-bitrate clips (park_joy, crowd_run); 0.97x–1.07x on
+  low-bitrate clips (pedestrian, rush_hour)**. Default from P8 up (inheritance off + Metal ME, brain off); opt-in at
+  P6–P7, where it ranges from +20% to −5% with the content. Not bit-exact with upstream by construction.
+  Open: a deterministic per-sequence gate (e.g. from lookahead statistics and QP) that turns inheritance off only
+  where entropy coding is long, to keep the gain at P6–P7 without the loss on low-bitrate content.
+- [ ] 7.6 **Status against the 20x goal (2026-12-08).** Fastest measured: 284–490 fps 1080p at P12 quality, 5–8x
+  SVT P4's fps. A GPU-resident encode pass is bounded by entropy coding + loop filters on the CPU (~700–900 fps on
+  park_joy if the GPU were free) and by GPU time of the same order as the CPU path it replaces (BENCHMARKS §9.3);
+  it can add to CPU throughput, not multiply it. 20x at equal quality is not reachable on a base M4.
+
 ## Phase 6 — "Fastest AV1 on Apple Silicon": Frontier Measurement + GPU-Resident Fast Lane [PAUSED 2026-12-05]
 
 Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tier) and **1.5–2x over P4 at matched BD-rate** (quality tier). 50x over P4 at equal quality is physically out of reach on M4 (~0.44 ms/frame incl. entropy coding) and will not be claimed.
@@ -248,7 +265,10 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
   with the QoS scheme above. The P-core share of their mode decision rose from 0.72 to 0.85–0.88, the wall time did
   not change (35–40 ms at layers 3/4): the picture needs ~125 ms of P-core work either way.
 - **More pictures in flight at P4 (`--lp 5`, `--lp 6`):** identical bitstream, 0–3% slower.
-- **Taking entropy coding off the reference chain (not implemented, 2026-12-07):** dependents wait for a
+- **Entropy-context inheritance off at P4–P5 (2026-12-07/08):** P4 4% slower (BENCHMARKS §8.4), P5 +7% on park_joy
+  and −3% on pedestrian. The P cores are the limit there; overlapping more pictures slows each one down.
+- **Taking entropy coding off the reference chain *exactly* (not implemented, 2026-12-07; superseded at P8+ by
+  7.5, which does it by giving up inheritance):** dependents wait for a
   reference's entropy coding only for its frame-end CDFs, which depend on mode decision output alone (CDEF strengths
   are literals, only the three loop-restoration CDFs depend on the filters), so a context-only pass could publish
   them early. Oracle (start dependents at reconstruction, stale contexts): +5.5% on park_joy, +2% on pedestrian at

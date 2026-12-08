@@ -81,7 +81,8 @@ ffmpeg -i input.mp4 -map 0:v:0 -pix_fmt yuv420p -f yuv4mpegpipe -strict -1 - \
 ffmpeg -i video.ivf -i input.mp4 -map 0:v -map 1:a -c copy output.mkv
 ```
 
-Useful environment switches: `METALAV1_GPU=0|1`, `METALAV1_STATS=1` (GPU timing summary), `METALAV1_ME_EXACT`
+Useful environment switches: `METALAV1_GPU=0|1`, `METALAV1_CDF_INHERIT=0|1` (entropy-context inheritance; off by
+default from preset 8 up when the GPU is on, see `docs/BENCHMARKS.md` §9), `METALAV1_STATS=1` (GPU timing summary), `METALAV1_ME_EXACT`
 (unset: exact GPU HME at presets ≤ 5; `1`: at every preset; `0`: legacy approximate GPU ME + lookahead hints, which
 change the bitstream), `METALAV1_HME_L1=0` (exact HME without the level-1 stage), `METALAV1_HME_ASYNC=1`
 (experimental: enumerate the exact-HME searches on a worker thread instead of SVT's serial picture-decision thread),

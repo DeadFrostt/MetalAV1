@@ -719,3 +719,110 @@ P4, 250 frames, CRF 30, 5 interleaved runs; baseline `cpu` = `build/metalav1` (n
 Everything bit-exact that exists today adds up to **1.05–1.06x at P4** on this machine. Individual runs vary by ±3%
 (e.g. the no-PGO HME + RDOQ column is 1.064x / 1.035x in §8.5 and 1.027x / 1.039x here), so differences of 1–2%
 between columns are at the resolution limit of five runs.
+
+---
+
+## Phase 9 — Fast presets: entropy coding off the reference chain, Metal ME back on (2026-12-08)
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1, Apple clang 21.0.0, `build/metalav1` Release + ThinLTO (no PGO),
+buffered input, branch `gpu-exact-me-l1-and-offloads` (3b638d2 + working tree). On battery for this session
+(Low Power Mode off). Clips re-downloaded from media.xiph.org; `park_joy` (first 250 frames) and `pedestrian_area`
+reproduce the P4 bitstreams of §8 byte for byte (md5 c91a8dfe / 4c7dee86). `×3` = the clip three times in a row
+(750 / 1125 frames), so that process start-up does not dominate at 300–500 fps. New held-out clips, not used for
+any decision before this section's defaults were chosen from the first two: `crowd_run_1080p50` and
+`rush_hour_1080p25` (500 frames each).
+
+### 9.1 At fast presets entropy coding is the reference chain
+
+`METALAV1_PIPE_TRACE`, CPU-only, CRF 36, 600 frames; medians per temporal layer in ms (as §8.2):
+
+| Clip, preset | Layer | md | EC | total | | Pictures in mode decision (time-weighted) | No picture in mode decision |
+|---|---|---:|---:|---:|---|---:|---:|
+| park_joy ×3, P12 (251 fps) | 0 | 11.0 | 15.2 | 27.9 | | 2.2 | 35% of the time |
+| | 1 | 4.9 | 11.8 | 19.0 | | | |
+| | 2 | 5.8 | 8.1 | 16.0 | | | |
+| | 3 | 7.9 | 6.1 | 16.9 | | | |
+| | 4 (not referenced) | 8.4 | 2.5 | 13.0 | | | |
+| pedestrian ×3, P12 (465 fps) | 0 | 7.9 | 2.8 | 14.2 | | 3.1 | 15% |
+| | 1 | 5.4 | 1.5 | 8.3 | | | |
+
+On high-bitrate content a reference picture's single-threaded entropy coding takes longer than its mode decision,
+and every dependent picture waits for it, because it starts from the reference's final CDFs
+(`frame_end_cdf_update_mode`, §8.2). Busy CPU by stage at park_joy P12 (`sample`): mode decision 4.1 cores, ME 1.7,
+entropy coding 1.5, everything else 0.5.
+
+### 9.2 Entropy-context inheritance off (`METALAV1_CDF_INHERIT=0`), and the Metal ME lane on top
+
+With inheritance off every frame starts from the default CDFs (`primary_ref_frame = NONE`), so a picture only waits
+for its references' reconstruction. This changes the bitstream, so it is scored on the frontier
+(`scripts/run_frontier_p9.sh`, `scripts/frontier.py`): 4 CRFs (24/30/36/42), one timed encode per CRF run alone,
+fps = frames / wall clock from process start, BD-rate vs SVT P8, **equal-quality speedup** = fps / SVT's fps
+interpolated along its own P5–P13 curve (CPU-only, inheritance on, i.e. upstream behaviour) at the same BD PSNR-Y.
+Every one of the 344 bitstreams decodes with standalone `dav1d` to the exact frame count.
+
+`a` = inheritance off, CPU-only. `b` = inheritance off + Metal ME lane (`METALAV1_ME_EXACT=0`, brain off).
+`c` = inheritance off + exact GPU HME. Cells: fps / BD PSNR-Y / equal-quality speedup (— where the point lies
+outside SVT's curve; then compare fps at the BD-rate shown).
+
+| Preset | Config | park_joy ×3 | pedestrian ×3 | crowd_run (held out) | rush_hour (held out) |
+|---|---|---|---|---|---|
+| P5 | SVT | 54.2 / −11.75% | 83.0 / −24.87% | | |
+| | a | 57.8 / −12.11% / — | 80.4 / −25.37% / — | | |
+| | c | 59.6 / −12.11% / — | 80.1 / −25.37% / — | | |
+| P6 | SVT | 73.3 / −4.06% | 102.0 / −21.27% | 72.0 / −6.94% | 97.7 / −19.07% |
+| | a | 82.1 / −4.43% / 1.136x | 102.5 / −21.46% / 1.016x | 75.6 / −6.94% / — | 95.7 / −18.35% / 0.953x |
+| | b | 87.0 / −4.26% / 1.196x | 106.7 / −21.13% / 1.042x | 79.1 / −7.45% / — | 98.0 / −18.05% / 0.965x |
+| | c | 84.8 / −4.43% / 1.174x | 102.4 / −21.46% / 1.015x | | |
+| P7 | SVT | 89.5 / −1.04% | 137.3 / −9.17% | 86.3 / −2.67% | 139.7 / −9.52% |
+| | a | 100.0 / −1.34% / 1.140x | 142.7 / −8.38% / 1.002x | | |
+| | c | 102.2 / −1.34% / 1.165x | 144.3 / −8.38% / 1.014x | | |
+| P8 | SVT | 113.6 / 0 | 208.7 / 0 | 113.3 / 0 | 216.7 / 0 |
+| | a | 125.6 / −0.26% / 1.173x | 218.4 / +0.62% / 1.034x | 123.1 / +0.32% / 1.075x | 225.5 / +0.59% / 1.028x |
+| | **b (default)** | 130.7 / −0.11% / **1.180x** | 225.2 / +0.65% / **1.065x** | 128.4 / −1.22% / **1.283x** | 230.6 / +0.73% / **1.049x** |
+| P10 | SVT | 214.4 / +14.94% | 429.6 / +47.60% | 229.7 / +24.42% | 429.0 / +28.92% |
+| | a | 243.6 / +15.18% / 1.133x | 424.5 / +48.17% / 0.987x | 250.8 / +24.68% / 1.091x | 435.1 / +29.88% / 1.009x |
+| | **b (default)** | 258.2 / +15.22% / **1.201x** | 417.7 / +48.35% / **0.971x** | 251.2 / +22.47% / **1.152x** | 441.4 / +29.68% / **1.025x** |
+| P12 | SVT | 227.3 / +20.24% | 459.2 / +70.07% | 239.2 / +33.83% | 452.4 / +39.31% |
+| | a | 264.0 / +20.13% / 1.167x | 475.1 / +70.35% / — | 273.1 / +33.39% / 1.144x | 456.6 / +40.31% / — |
+| | **b (default)** | 283.8 / +20.27% / — (1.25x fps at +0.03% BD) | 449.6 / +70.44% / — (0.98x fps at +0.4% BD) | 286.1 / +30.86% / **1.212x** | 461.9 / +39.72% / — (1.02x fps at +0.4% BD) |
+
+Reading:
+- **Inheritance costs almost nothing in compression here:** −0.4% to +1.0% BD PSNR-Y across four clips and P5–P12.
+- **High-bitrate content (park_joy, crowd_run) gains 13–28% at equal quality at P8–P12**, and 14–20% at P6–P7 on
+  park_joy. There SVT P10 with the new defaults (258 fps at +15.2%) beats SVT P12 (227 fps at +20.2%) outright.
+- **Low-bitrate content (pedestrian, rush_hour) is within ±5%**: +3–7% at P8, −3% to +3% at P10/P12, and −4 to −5% at
+  P6 on rush_hour. Entropy coding is 1–3 ms per picture on these clips, so there was little to take off the chain.
+- **The Metal ME lane, 0.96–1.01x on its own at P8–P12 (§6.7), is worth +1 to +19% on top of `a`** once the pipeline
+  is CPU-bound instead of waiting on entropy coding (P10/P12 pedestrian: −2 to −5%).
+- At P4 the same switch is slower (§8.4): there the P cores are the limit.
+
+Defaults chosen from this: inheritance off and the Metal ME lane on (brain off) **from P8 up**; unchanged below
+(P≤5: exact GPU HME, bit-identical to CPU-only; P6–P7: CPU ME). `METALAV1_GPU=0` restores upstream behaviour at every preset
+(CPU-only, inheritance on), `METALAV1_ME_EXACT=1` keeps the exact, bit-identical mode (inheritance on),
+`METALAV1_CDF_INHERIT=1` keeps inheritance with the GPU on; `METALAV1_CDF_INHERIT=0` forces it off at any preset;
+`METALAV1_CDF_INHERIT_OFF_PRESET=N` moves the threshold. P6–P7 stay opt-in because the result there depends on the
+content (+14–20% to −5%).
+
+Check of the shipped defaults (no environment variables) against upstream behaviour, CRF 36, 600 frames, best of 2:
+
+| Clip | Preset | Upstream behaviour (fps) | Default (fps) | Ratio | Bitstream size |
+|---|---|---:|---:|---:|---:|
+| park_joy ×3 | P8 | 120.0 | 136.4 | 1.14x | −1.98% |
+| park_joy ×3 | P12 | 244.9 | 298.5 | 1.22x | −0.44% |
+| pedestrian ×3 | P8 | 208.3 | 220.6 | 1.06x | +1.28% |
+| pedestrian ×3 | P12 | 465.1 | 487.8 | 1.05x | +0.62% |
+| park_joy | P4 | 40.7 | 42.4 | 1.04x | identical bitstream |
+
+### 9.3 What this says about 20x, and about a GPU-resident encoder
+
+- Fastest measured configuration: 284–298 fps (park_joy) to 450–490 fps (pedestrian) at 1080p, at P12 quality.
+  That is 5–8x the fps of SVT P4 on the same clip, at +20% to +70% BD-rate relative to P8. 20x P4's fps would be
+  840–1,280 fps.
+- With the defaults at park_joy P12 the encoder uses 8.3 of 10 cores. Mode decision is ~19 ms of thread time per
+  frame, entropy coding 5.5 ms per frame and strictly serial per picture.
+- If the GPU did all of mode decision, prediction, transform, quantization, reconstruction and ME for free, the CPU
+  would still spend ~7–8 ms per frame on entropy coding and the loop filters on park_joy: a ceiling of roughly
+  700–900 fps on this machine's 6.8 P-core equivalents, before the GPU's own time. The Metal ME lane alone needs
+  0.87 ms per frame back to back (§6.9) and a 1080p plane of inverse transforms 0.3 ms (§6.4); a full encode pass on
+  the GPU is several ms per frame, i.e. a few hundred fps — the same order as the CPU path it would replace.
+  A GPU-resident pass can therefore add to the CPU's throughput (both encoding at once), not multiply it.
