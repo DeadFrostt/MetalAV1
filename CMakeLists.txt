@@ -85,6 +85,7 @@ add_library(metalav1_core STATIC
     src/backend/command_queue.mm
     src/backend/metal_backend.mm
     src/backend/svt_me_pipeline.mm
+    src/backend/svt_exact_hme_core.cpp
     src/backend/svt_exact_hme.mm
     src/backend/svt_exact_cdef.mm
     src/backend/scheduler.cpp
@@ -224,6 +225,10 @@ if(METALAV1_ENABLE_TESTS)
         target_compile_options(metalav1_cdef_search_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
         add_test(NAME metalav1_cdef_exact COMMAND metalav1_cdef_search_tests)
         set_tests_properties(metalav1_cdef_exact PROPERTIES SKIP_RETURN_CODE 77)
+        add_executable(metalav1_rdoq_ctx_tests tests/test_rdoq_ctx.cpp)
+        target_link_libraries(metalav1_rdoq_ctx_tests PRIVATE metalav1_core metalav1_svt_ref)
+        target_compile_options(metalav1_rdoq_ctx_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
+        add_test(NAME metalav1_rdoq_ctx_exact COMMAND metalav1_rdoq_ctx_tests)
         add_test(NAME metalav1_exact_me_encode
                  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_exact_me.sh" "$<TARGET_FILE_DIR:metalav1_sad_loop_tests>/metalav1_enc")
         set_tests_properties(metalav1_exact_me_encode PROPERTIES SKIP_RETURN_CODE 77)

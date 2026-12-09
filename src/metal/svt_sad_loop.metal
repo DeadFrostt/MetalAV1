@@ -1,5 +1,6 @@
 // MetalAV1 exact HME: GPU port of SVT-AV1's svt_sad_loop_kernel() (C / NEON) for the
-// window searches of pre-HME and HME level 0.
+// window searches of pre-HME and HME level 0 (svt_sad_loop_u8: blocks up to 16x16) and HME level 1
+// (svt_sad_loop_u8_w32: blocks up to 32x32).
 //
 // Each job is one call SVT-AV1 would make: a block_w x block_h source block (rows already
 // sub-sampled by the caller through the strides) is compared against every position of a
@@ -9,8 +10,8 @@
 // With skip_search_line (16-wide blocks of height <= 16 only), even search rows are skipped.
 //
 // Jobs reference one per-frame arena buffer holding byte copies of the padded SVT planes.
-// The host only submits jobs with block_w <= 16 and 2 <= block_h <= 16, and ref_stride equal to
-// src_stride_raw (full SAD) or twice it (sub-sampled SAD).
+// The host only submits jobs with block_w and block_h within the kernel's limit, block_h >= 2, and
+// ref_stride equal to src_stride_raw (full SAD) or twice it (sub-sampled SAD).
 //
 // Implementation: the search window is staged in threadgroup memory in chunks of search rows;
 // each thread scores 4 horizontally adjacent positions per item, reusing every loaded ref word.
@@ -39,18 +40,17 @@ struct SadLoopResultGPU {
 constant uint kSadLoopThreads = 64;     // 2 SIMD-groups: small footprint, several groups per GPU core
 constant uint kTileBytes      = 6144;   // staged reference rows per chunk (must match the host)
 
-kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
-                            device const SadLoopJobGPU* jobs   [[buffer(1)]],
-                            device SadLoopResultGPU*    out    [[buffer(2)]],
-                            constant uint&              n_jobs [[buffer(3)]],
-                            uint tg  [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]]) {
-    if (tg >= n_jobs) return;
-    const SadLoopJobGPU j = jobs[tg];
-
-    threadgroup half4  tg_srch[16 * 4];  // 16 rows x 16 samples as half (zero-padded to 4-sample words)
-    threadgroup half   tg_ref[kTileBytes / 2];  // staged reference samples as half
-    threadgroup uint2  tg_best[kSadLoopThreads / 32];
+// MAX_W / MAX_H: largest block the variant accepts (source staged as MAX_H rows of MAX_W / 4 words).
+template <uint MAX_W, uint MAX_H>
+static inline void sad_loop_impl(device const uchar*         arena,
+                                 device const SadLoopJobGPU& jref,
+                                 device SadLoopResultGPU*    out_slot,
+                                 threadgroup half4*          tg_srch,
+                                 threadgroup half*           tg_ref,
+                                 threadgroup uint2*          tg_best,
+                                 uint                        tid) {
+    const SadLoopJobGPU j = jref;
+    constexpr uint kSrcWords = MAX_W / 4u;  // half4 words per staged source row
 
     const uint bw = j.block_w, bh = j.block_h;
     const uint sw = uint(max(int(j.sa_w), 0)), sh = uint(max(int(j.sa_h), 0));
@@ -71,10 +71,13 @@ kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
     const uint need_w     = sw + bw - 1u;              // window columns any position reads
 
     threadgroup half* srch = reinterpret_cast<threadgroup half*>(tg_srch);
-    for (uint i = tid; i < 16u * 16u; i += kSadLoopThreads) {
-        const uint r = i >> 4, c = i & 15u;
+    for (uint i = tid; i < MAX_H * MAX_W; i += kSadLoopThreads) {
+        const uint r = i / MAX_W, c = i % MAX_W;
         srch[i] = (r < bh && c < bw) ? half(arena[j.src_off + r * j.src_stride + c]) : 0.0h;
     }
+    // Exact FP16: |s - r| <= 255 and each half lane takes one term per staged word per row, so a lane
+    // sums at most rows_per_flush * bw4 <= 8 terms (<= 2040 < 2048) before it is flushed to FP32.
+    const uint rows_per_flush = max(1u, 8u / bw4);
 
     const uint max_rows = (kTileBytes / 2u) / tile_w;
     const uint chunk    = (max_rows > reach) ? (max_rows - reach + 1u) : 1u;  // search rows per chunk
@@ -105,12 +108,10 @@ kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
             const uint g  = gl;  // word offset within the staged strip
             const uint y  = p + k * (v0 + yy);
             if (skip && (y & 1u) == 0) continue;
-            // Exact FP16: |s - r| <= 255 and each half lane sums at most 8 such terms per flush
-            // (2 rows x <= 4 words), i.e. <= 2040 < 2048, so every partial sum is an exact integer.
             float4 f0 = 0, f1 = 0, f2 = 0, f3 = 0;
             const uint full_words = bw >> 2, tail = bw & 3u;
             const half4 m = half4(tail > 0u ? 1.0h : 0.0h, tail > 1u ? 1.0h : 0.0h, tail > 2u ? 1.0h : 0.0h, 0.0h);
-            if (bw == 16u) {
+            if (MAX_W == 16u && bw == 16u) {
                 // Fast path (every full-width HME block): fully unrolled 16-sample rows.
                 for (uint r0 = 0; r0 < bh; r0 += 2u) {
                     half4 h0 = 0, h1 = 0, h2 = 0, h3 = 0;
@@ -120,7 +121,7 @@ kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
                         if (r >= bh) break;
                         threadgroup const half4* rr = reinterpret_cast<threadgroup const half4*>(
                                                           tg_ref + (yy + r) * tile_w) + g;
-                        threadgroup const half4* ss = tg_srch + r * 4u;
+                        threadgroup const half4* ss = tg_srch + r * kSrcWords;
                         const half4 w0 = rr[0], w1 = rr[1], w2 = rr[2], w3 = rr[3], w4 = rr[4];
                         const half4 q0 = ss[0], q1 = ss[1], q2 = ss[2], q3 = ss[3];
 #define MAV1_ACC(q, a, b)                               \
@@ -140,13 +141,13 @@ kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
                     f3 += float4(h3);
                 }
             } else
-            for (uint r0 = 0; r0 < bh; r0 += 2u) {
+            for (uint r0 = 0; r0 < bh; r0 += rows_per_flush) {
                 half4 h0 = 0, h1 = 0, h2 = 0, h3 = 0;
-                const uint r_end = min(r0 + 2u, bh);
+                const uint r_end = min(r0 + rows_per_flush, bh);
                 for (uint r = r0; r < r_end; ++r) {
                     threadgroup const half4* rr = reinterpret_cast<threadgroup const half4*>(
                                                       tg_ref + (yy + r) * tile_w) + g;
-                    threadgroup const half4* ss = tg_srch + r * 4u;
+                    threadgroup const half4* ss = tg_srch + r * kSrcWords;
                     half4 a = rr[0];
                     for (uint c = 0; c < full_words; ++c) {
                         const half4 sv = ss[c];
@@ -212,6 +213,34 @@ kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
             res.y = short(p / sw);
             res.x = short(p - (p / sw) * sw);
         }
-        out[tg] = res;
+        *out_slot = res;
     }
+}
+
+kernel void svt_sad_loop_u8(device const uchar*         arena  [[buffer(0)]],
+                            device const SadLoopJobGPU* jobs   [[buffer(1)]],
+                            device SadLoopResultGPU*    out    [[buffer(2)]],
+                            constant uint&              n_jobs [[buffer(3)]],
+                            uint tg  [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    if (tg >= n_jobs) return;
+    threadgroup half4 tg_srch[16 * 4];          // 16 rows x 16 samples (zero-padded 4-sample words)
+    threadgroup half  tg_ref[kTileBytes / 2];   // staged reference samples
+    threadgroup uint2 tg_best[kSadLoopThreads / 32];
+    sad_loop_impl<16, 16>(arena, jobs[tg], out + tg, tg_srch, tg_ref, tg_best, tid);
+}
+
+// HME level 1: quarter-resolution 64x64 blocks (32 x 32, or 32 x 16 rows with sub-sampled SAD).
+// Same algorithm; only the staged source grows (2 KB), so level 0 keeps its smaller footprint.
+kernel void svt_sad_loop_u8_w32(device const uchar*         arena  [[buffer(0)]],
+                                device const SadLoopJobGPU* jobs   [[buffer(1)]],
+                                device SadLoopResultGPU*    out    [[buffer(2)]],
+                                constant uint&              n_jobs [[buffer(3)]],
+                                uint tg  [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    if (tg >= n_jobs) return;
+    threadgroup half4 tg_srch[32 * 8];          // 32 rows x 32 samples
+    threadgroup half  tg_ref[kTileBytes / 2];
+    threadgroup uint2 tg_best[kSadLoopThreads / 32];
+    sad_loop_impl<32, 32>(arena, jobs[tg], out + tg, tg_srch, tg_ref, tg_best, tid);
 }

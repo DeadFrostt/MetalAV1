@@ -545,3 +545,484 @@ entropy coding 4.7%, CDEF 3.7% (search ~3.2%), loop restoration 2.6% (search ~2.
 the encoder a frame's search takes 2.0–4.9 ms of GPU time (shared with the HME batches, and the GPU clocks down
 between bursts), and CDEF threads waited 3–5 ms per frame. Without waiting (`METALAV1_CDEF_WAIT=0`, CPU search when
 the GPU is behind) the GPU result was never ready in time: 0 of 13,303 filter blocks.
+
+### 7.5 Other Apple Silicon chips (issue #3)
+
+All results above are from one base M4. Chips differ in exactly the things this design depends on: GPU core count
+and clock (how fast a picture's batches return), P/E core mix (how fast SVT's ME threads reach each block), and
+memory bandwidth. `scripts/bench_chip.sh` measures one machine end to end and prints a block for this table: it
+records the hardware and toolchain, runs `ctest`, then interleaves CPU-only SVT-AV1 with the exact GPU paths on
+the same binary (`scripts/ab_encoders.py`; exact variants must match CPU-only's md5, so the fps ratio *is* the
+equal-quality speedup), and collects the per-stage hit/readiness counters. `FRONTIER=1` adds the full P2–P8
+frontier (`scripts/run_frontier_p7.sh`, ~1–2 h).
+
+```bash
+# clips: build/test_clips/real_park_joy_1080p.y4m, real_pedestrian_1080p.y4m (Xiph, see README)
+scripts/bench_chip.sh                      # P4 and P6, whole clips, 3 runs, CRF 30
+PRESETS="2 4 6 8" FRAMES=200 scripts/bench_chip.sh
+```
+
+| Chip | CPU (P+E) | GPU cores | Memory | macOS / clang | P4 exact HME L0 | + L1 | + L1 async | P6 + L1 async | Source |
+|---|---|---:|---:|---|---:|---:|---:|---:|---|
+| M4 | 4+6 | 10 | 16 GB | 27.2.1 / 21.0.0 | 1.04–1.11x | pending | pending | pending | §7.3 |
+| M1 / M1 Pro / M1 Max | | | | | | | | | wanted |
+| M2 / M2 Pro / M2 Max | | | | | | | | | wanted |
+| M3 / M3 Pro / M3 Max | | | | | | | | | wanted |
+| M4 Pro / M4 Max | | | | | | | | | wanted |
+
+Speedups are fps vs CPU-only SVT-AV1 on the same machine (pedestrian–park_joy range); every exact row must be
+"identical" in the report's Bitstreams column. What to look for: on chips with more GPU cores the `gpu not ready`
+counters should fall and the level-1 / async columns gain; on M1 (no `i8mm`, older GPU) the CPU baseline is slower,
+which favours the offload. Please attach the whole `build/bench_chip/<timestamp>/` directory to issue #3.
+
+---
+
+## Phase 8 — Where a P4 encode's time goes on an M4: P/E cores and the reference chain (2026-12-07)
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1, Apple clang 21.0.0, `build/metalav1` Release + ThinLTO (no PGO),
+buffered input, branch `gpu-exact-me-l1-and-offloads` (e35beec + working tree). Clip unless noted: `park_joy` 1080p,
+250 frames, P4, CRF 30. The desktop was in normal use (run-to-run wall noise ±3–5%), so CPU work is compared by
+retired cycles, which repeat to ~1%.
+
+Tools added for this section:
+- `tools/pe_time.c` — runs a command and reports wall time, P-core and E-core CPU time, instructions and cycles
+  (`proc_pid_rusage`, `RUSAGE_INFO_V6`).
+- `METALAV1_PIPE_TRACE=1` + `scripts/pipe_trace.py` — one line per picture-level pipeline event (picture manager
+  start, mode decision begin/end and every mode decision task with the CPU it ended on, DLF/CDEF/restoration end,
+  entropy coding begin/end, packetization). Off by default; bitstream unchanged with it on.
+
+### 8.1 P-core / E-core accounting
+
+| Config | Wall (s) | CPU (s) | P-core time (s) / cores busy | E-core time (s) / cores busy | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU-only (`METALAV1_GPU=0`) | 6.06–6.27 | 47.4–48.5 | 21.4–21.6 / 3.45–3.54 of 4 | 26.0–27.0 / 4.2–4.3 of 6 | 590 G | 157–160 G |
+| + exact GPU HME (L0) | 5.81–5.82 | 43.4 | 20.0–20.2 / 3.44–3.47 | 23.3–23.4 / 4.0 | 502–503 G | 144 G |
+
+- Per core type (`pe_time`, CPU-only run): P cores 384 G instructions in 84.5 G cycles (3.9 GHz average, IPC 4.55),
+  E cores 208 G instructions in 70.9 G cycles (2.8 GHz, IPC 2.94). 54% of the CPU time is spent on E cores, but
+  they retire 35% of the instructions: one E core does 0.46x the work of a P core on this code.
+- The P cores are ~87% busy, the E cores ~72%.
+- Exact GPU HME removes 15% of the instructions and 8.5% of the cycles, almost all of it E-core time (−2.7 s E,
+  −1.3 s P), and wall time improves 4%: taking work off the E cores is worth about half as much as its CPU share.
+- `--lp 5` / `--lp 6` (16 / 20 pictures and mode decision threads in flight instead of 12): 6.28–6.52 s vs
+  6.23–6.35 s, identical bitstream. More pictures in flight do not help at P4 either (BENCHMARKS §6.7 measured
+  P8–P12).
+
+### 8.2 The reference chain (`METALAV1_PIPE_TRACE`)
+
+Medians per temporal layer, CPU-only, ms. `md` = wall time of mode decision, `md thr` = thread time in mode
+decision tasks, `par` = their ratio, `P` = share of that thread time on P cores, `total` = picture manager start →
+packetization.
+
+| Layer | Pictures | md | md thr | par | P | DLF | CDEF | rest | EC | total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 9 | 102.6 | 468.8 | 4.6 | 0.75 | 9.3 | 4.2 | 2.5 | 16.4 | 137.3 |
+| 1 | 10 | 42.2 | 184.6 | 4.4 | 0.71 | 0.0 | 3.4 | 2.1 | 12.9 | 73.6 |
+| 2 | 18 | 45.0 | 175.6 | 3.9 | 0.74 | 0.0 | 3.3 | 2.5 | 10.6 | 69.4 |
+| 3 | 36 | 37.2 | 165.0 | 4.4 | 0.72 | 0.0 | 2.9 | 2.3 | 9.7 | 55.8 |
+| 4 | 64 | 38.0 | 138.9 | 3.7 | 0.66 | 0.0 | 2.9 | 2.5 | 7.1 | 53.2 |
+| 5 (not referenced) | 112 | 32.5 | 86.3 | 2.7 | 0.58 | 0.0 | 0.1 | 0.0 | 4.1 | 39.1 |
+
+- Time-weighted, only **2.6 pictures are in flight and 2.0 in mode decision** (12 slots available); for 15% of the
+  time no picture is in mode decision at all, for 23% exactly one.
+- Reason: the reference pictures of a mini-GOP form a nearly serial chain. A picture is started when all its
+  references are reconstructed **and** entropy coded (it inherits the entropy contexts of its primary reference,
+  `frame_end_cdf_update_mode`), and in the trace every layer-3 and layer-4 picture starts at the moment the previous
+  picture of its own layer is packetized. Timeline of one mini-GOP: layer-4 picture 98 is packetized at 2276.4 ms →
+  pictures 97, 99 (layer 5) and 102 (layer 4) start at 2276.4 ms; 102 is packetized at 2353.8 ms → 101, 103, 106
+  start at 2353.9 ms; and so on. 16 of the 32 pictures of a mini-GOP are on that chain.
+- A chain picture's latency is mode decision (~70%), entropy coding (13–17%, one thread, runs after the loop
+  filters) and the loop filters (~10%).
+- Mode decision of one picture keeps only ~4 threads busy, although the superblock wavefront of a 1080p picture
+  (30×17 superblocks, top-right dependency) allows ~8 with equal superblock costs: with rows on both core types the
+  wavefront advances at the pace of its slowest row.
+
+### 8.3 Scheduling experiments (all bit-identical to the baseline; none kept)
+
+Wall time, same clip and settings, 2–3 interleaved runs each; baseline 6.03–6.43 s across these sessions.
+
+| Experiment | Wall (s) | Baseline in the same session (s) | Note |
+|---|---:|---:|---|
+| Per-stage QoS off (`METALAV1_QOS=0`) | 6.41 | 6.27 | noise |
+| Per-task QoS: user-interactive while a thread works on a reference picture (MD, filters, EC), utility / default / user-initiated otherwise | 6.03–6.08 | 6.18–6.43 | ≤ 2%, inside the noise; P share of layer-5 MD 0.58 → 0.45, reference pictures 0.72 → 0.69–0.78 |
+| Same, background QoS for non-reference work | 6.70–7.64 | 6.10–6.52 | slower: P cores only 2.7 busy, background threads are throttled |
+| Per-task QoS + at most 4 / 5 / 6 wavefront rows of a reference picture in work | 6.15–6.31 / 6.08–6.17 / 5.97–6.20 | 6.08–6.18 | P share of reference-picture MD 0.72 → 0.85–0.88, MD wall time unchanged (38–40 ms at layer 3/4) |
+
+`pthread_cpu_number_np()` shows that macOS 27 runs threads of every QoS class, background included, on P cores when
+they are free; the class only decides who keeps a P core under contention, and that shifts the shares by ~10 points,
+not enough to change a picture's latency. With 4 rows on P cores a layer-3 picture still needs 35–40 ms: its mode
+decision is ~125 ms of P-core work, i.e. ≥ 31 ms on four P cores. The reference chain is bound by P-core work, not
+by thread placement.
+
+### 8.4 Upper bounds for restructuring the chain (diagnostic builds, not bit-exact, removed again)
+
+| Oracle | park_joy P4 wall (s) | pedestrian P4 wall (s, 375 f) | Reading |
+|---|---:|---:|---|
+| Baseline, CPU-only | 6.20–6.39 | 5.97–6.22 | |
+| Dependent pictures start when the reference's reconstruction is ready, without waiting for its entropy coding (stale contexts, undecodable stream) | 5.87–5.99 (**+5.5%**) | 5.86–6.07 (+2%) | ceiling for taking entropy coding off the chain |
+| Exact GPU HME | 5.85–5.92 | 5.90–5.93 | |
+| Exact GPU HME + the same oracle | 5.48–5.71 (+5% over HME) | 5.87 (+1%) | |
+| `frame_end_cdf_update_mode = 0` (no context inheritance at all) | 6.43–6.48 (slower) | — | 16% more CPU work, mode decision per picture slower once more pictures overlap |
+
+Taking entropy coding off the chain exactly is possible (the frame-end contexts depend only on mode decision
+output, except the three loop-restoration CDFs; CDEF strengths are coded as literals), but it needs a second,
+context-only entropy pass per reference picture, and the ceiling above is before that cost. Not implemented.
+
+### 8.5 RDOQ with precomputed contexts on Arm (`svt_av1_get_nz_map_contexts_2d_rows_neon`) — kept, default on
+
+SVT-AV1 v4.3.1 compiles six code paths only for x86 (`SVT_X86_ONLY_KERNEL_PATHS`) because the kernels they are
+built around have no Arm SIMD version. The largest is in RDOQ (`svt_av1_optimize_b`, inlined into
+`svt_aom_quantize_inv_quantize`: 13–14% of busy CPU at P4, the hottest function of the encoder): on x86 the
+`TX_CLASS_2D` coefficient contexts are computed once per block by an AVX2 kernel and then read from a table,
+refreshed where a level changes; on Arm every coefficient recomputes its context from five neighbouring levels.
+MetalAV1 adds the NEON kernel (built from the helpers of the existing `svt_av1_get_nz_map_contexts_neon`) and
+enables the path on Arm; `METALAV1_RDOQ_NZ_CTX=0` selects the old path.
+
+Correctness: `metalav1_rdoq_ctx_exact` (CTest): 4,024,000 contexts over all 19 transform sizes, every row count,
+level patterns from all-zero to saturated, NEON vs SVT's C kernel, 0 mismatches. Encodes with the path on and off
+are byte-identical for 40 of 40 pairs (pedestrian, park_joy, synthetic 10-bit, motion; P2/P4/P6/P8/P10; CRF 20 and
+40) and in every run below.
+
+CPU work, park_joy P4 250 f (`tools/pe_time`): 592.9 G → 584.4 G instructions (−1.4%), 160.4 G → 158.5 G cycles
+(−1.2%) in back-to-back runs; −2% to −3% cycles in a later, noisier session.
+
+End to end, `scripts/ab_encoders.py`, 5 interleaved runs (P2: 3 runs, 96 frames), 250 frames, CRF 30, same binary;
+`cpu` = `METALAV1_GPU=0 METALAV1_RDOQ_NZ_CTX=0`, `hme` = exact GPU HME (`METALAV1_ME_EXACT=1 METALAV1_HME_L1=0`):
+
+| Clip | Preset | cpu fps | cpu + RDOQ path | hme | hme + RDOQ path | Bitstream |
+|---|---|---:|---:|---:|---:|---|
+| park_joy | P2 | 8.8 | 8.9 (1.007x) | — | — | identical (md5 0936a526) |
+| park_joy | P4 | 41.8 | 42.7 (1.023x) | 44.3 (1.060x) | **44.5 (1.064x)** | identical (md5 c91a8dfe) |
+| park_joy | P6 | 74.6 | 75.9 (1.018x) | 75.6 (1.013x) | **77.0 (1.033x)** | identical (md5 5619ef04) |
+| pedestrian | P4 | 64.2 | 64.8 (1.009x) | 66.2 (1.032x) | **66.4 (1.035x)** | identical (md5 4c7dee86) |
+| pedestrian | P6 | 101.6 | 103.0 (1.014x) | 103.1 (1.015x) | **103.7 (1.021x)** | identical (md5 0f2744c4) |
+
+The RDOQ path is worth 1–2% on its own. The `hme` columns also re-measure exact GPU HME with the lock-free result
+lookup (`svt_exact_hme_core.cpp`): 1.03–1.06x at P4 and now positive at P6 (was 0.99x in §7.3; a run of
+`scripts/bench_chip.sh` earlier the same day, before that change and under heavier background load, had it at
+0.85–0.97x).
+
+Tried on top and not kept: writing the level-0/1 branch of `update_coeff_simple()` so that Apple Clang emits one
+straight-line sequence for zero and one coefficients (it otherwise branches on the coefficient being zero, and after
+that on |level| ≤ 1): cycles within run-to-run noise of the unmodified code (157.2–159.5 G vs 158.4–158.6 G).
+
+### 8.6 Stack of the exact paths with ThinLTO + PGO (`scripts/build_pgo.sh`, profile retrained on this tree)
+
+P4, 250 frames, CRF 30, 5 interleaved runs; baseline `cpu` = `build/metalav1` (no PGO), `METALAV1_GPU=0`,
+`METALAV1_RDOQ_NZ_CTX=0`. All ten variants' bitstreams are identical per clip (md5 c91a8dfe / 4c7dee86).
+
+| Clip | cpu | PGO cpu | PGO + RDOQ path | PGO + RDOQ path + exact GPU HME | no PGO: RDOQ path + exact GPU HME |
+|---|---:|---:|---:|---:|---:|
+| park_joy | 42.7 | 43.0 (1.006x) | 44.3 (1.037x) | **45.5 (1.064x)** | 43.9 (1.027x) |
+| pedestrian | 62.9 | 63.5 (1.011x) | 63.8 (1.015x) | **66.2 (1.054x)** | 65.3 (1.039x) |
+
+Everything bit-exact that exists today adds up to **1.05–1.06x at P4** on this machine. Individual runs vary by ±3%
+(e.g. the no-PGO HME + RDOQ column is 1.064x / 1.035x in §8.5 and 1.027x / 1.039x here), so differences of 1–2%
+between columns are at the resolution limit of five runs.
+
+---
+
+## Phase 9 — Fast presets: entropy coding off the reference chain, Metal ME back on (2026-12-08)
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1, Apple clang 21.0.0, `build/metalav1` Release + ThinLTO (no PGO),
+buffered input, branch `gpu-exact-me-l1-and-offloads` (3b638d2 + working tree). On battery for this session
+(Low Power Mode off). Clips re-downloaded from media.xiph.org; `park_joy` (first 250 frames) and `pedestrian_area`
+reproduce the P4 bitstreams of §8 byte for byte (md5 c91a8dfe / 4c7dee86). `×3` = the clip three times in a row
+(750 / 1125 frames), so that process start-up does not dominate at 300–500 fps. New held-out clips, not used for
+any decision before this section's defaults were chosen from the first two: `crowd_run_1080p50` and
+`rush_hour_1080p25` (500 frames each).
+
+### 9.1 At fast presets entropy coding is the reference chain
+
+`METALAV1_PIPE_TRACE`, CPU-only, CRF 36, 600 frames; medians per temporal layer in ms (as §8.2):
+
+| Clip, preset | Layer | md | EC | total | | Pictures in mode decision (time-weighted) | No picture in mode decision |
+|---|---|---:|---:|---:|---|---:|---:|
+| park_joy ×3, P12 (251 fps) | 0 | 11.0 | 15.2 | 27.9 | | 2.2 | 35% of the time |
+| | 1 | 4.9 | 11.8 | 19.0 | | | |
+| | 2 | 5.8 | 8.1 | 16.0 | | | |
+| | 3 | 7.9 | 6.1 | 16.9 | | | |
+| | 4 (not referenced) | 8.4 | 2.5 | 13.0 | | | |
+| pedestrian ×3, P12 (465 fps) | 0 | 7.9 | 2.8 | 14.2 | | 3.1 | 15% |
+| | 1 | 5.4 | 1.5 | 8.3 | | | |
+
+On high-bitrate content a reference picture's single-threaded entropy coding takes longer than its mode decision,
+and every dependent picture waits for it, because it starts from the reference's final CDFs
+(`frame_end_cdf_update_mode`, §8.2). Busy CPU by stage at park_joy P12 (`sample`): mode decision 4.1 cores, ME 1.7,
+entropy coding 1.5, everything else 0.5.
+
+### 9.2 Entropy-context inheritance off (`METALAV1_CDF_INHERIT=0`), and the Metal ME lane on top
+
+With inheritance off every frame starts from the default CDFs (`primary_ref_frame = NONE`), so a picture only waits
+for its references' reconstruction. This changes the bitstream, so it is scored on the frontier
+(`scripts/run_frontier_p9.sh`, `scripts/frontier.py`): 4 CRFs (24/30/36/42), one timed encode per CRF run alone,
+fps = frames / wall clock from process start, BD-rate vs SVT P8, **equal-quality speedup** = fps / SVT's fps
+interpolated along its own P5–P13 curve (CPU-only, inheritance on, i.e. upstream behaviour) at the same BD PSNR-Y.
+Every one of the 288 bitstreams behind the table decodes with standalone `dav1d` to the exact frame count.
+
+`a` = inheritance off, CPU-only. `b` = inheritance off + Metal ME lane (`METALAV1_ME_EXACT=0`, brain off).
+`c` = inheritance off + exact GPU HME. Cells: fps / BD PSNR-Y / equal-quality speedup (— where the point lies
+outside SVT's curve; then compare fps at the BD-rate shown).
+
+| Preset | Config | park_joy ×3 | pedestrian ×3 | crowd_run (held out) | rush_hour (held out) |
+|---|---|---|---|---|---|
+| P5 | SVT | 54.2 / −11.75% | 83.0 / −24.87% | | |
+| | a | 57.8 / −12.11% / — | 80.4 / −25.37% / — | | |
+| | c | 59.6 / −12.11% / — | 80.1 / −25.37% / — | | |
+| P6 | SVT | 73.3 / −4.06% | 102.0 / −21.27% | 72.0 / −6.94% | 97.7 / −19.07% |
+| | a | 82.1 / −4.43% / 1.136x | 102.5 / −21.46% / 1.016x | 75.6 / −6.94% / — | 95.7 / −18.35% / 0.953x |
+| | b | 87.0 / −4.26% / 1.196x | 106.7 / −21.13% / 1.042x | 79.1 / −7.45% / — | 98.0 / −18.05% / 0.965x |
+| | c | 84.8 / −4.43% / 1.174x | 102.4 / −21.46% / 1.015x | | |
+| P7 | SVT | 89.5 / −1.04% | 137.3 / −9.17% | 86.3 / −2.67% | 139.7 / −9.52% |
+| | a | 100.0 / −1.34% / 1.140x | 142.7 / −8.38% / 1.002x | | |
+| | c | 102.2 / −1.34% / 1.165x | 144.3 / −8.38% / 1.014x | | |
+| P8 | SVT | 113.6 / 0 | 208.7 / 0 | 113.3 / 0 | 216.7 / 0 |
+| | a | 125.6 / −0.26% / 1.173x | 218.4 / +0.62% / 1.034x | 123.1 / +0.32% / 1.075x | 225.5 / +0.59% / 1.028x |
+| | **b (default)** | 130.7 / −0.11% / **1.180x** | 225.2 / +0.65% / **1.065x** | 128.4 / −1.22% / **1.283x** | 230.6 / +0.73% / **1.049x** |
+| P10 | SVT | 214.4 / +14.94% | 429.6 / +47.60% | 229.7 / +24.42% | 429.0 / +28.92% |
+| | a | 243.6 / +15.18% / 1.133x | 424.5 / +48.17% / 0.987x | 250.8 / +24.68% / 1.091x | 435.1 / +29.88% / 1.009x |
+| | **b (default)** | 258.2 / +15.22% / **1.201x** | 417.7 / +48.35% / **0.971x** | 251.2 / +22.47% / **1.152x** | 441.4 / +29.68% / **1.025x** |
+| P12 | SVT | 227.3 / +20.24% | 459.2 / +70.07% | 239.2 / +33.83% | 452.4 / +39.31% |
+| | a | 264.0 / +20.13% / 1.167x | 475.1 / +70.35% / — | 273.1 / +33.39% / 1.144x | 456.6 / +40.31% / — |
+| | **b (default)** | 283.8 / +20.27% / — (1.25x fps at +0.03% BD) | 449.6 / +70.44% / — (0.98x fps at +0.4% BD) | 286.1 / +30.86% / **1.212x** | 461.9 / +39.72% / — (1.02x fps at +0.4% BD) |
+
+Reading:
+- **Inheritance costs almost nothing in compression here:** −0.4% to +1.0% BD PSNR-Y across four clips and P5–P12.
+- **High-bitrate content (park_joy, crowd_run) gains 13–28% at equal quality at P8–P12**, and 14–20% at P6–P7 on
+  park_joy. There SVT P10 with the new defaults (258 fps at +15.2%) beats SVT P12 (227 fps at +20.2%) outright.
+- **Low-bitrate content (pedestrian, rush_hour) is within ±5%**: +3–7% at P8, −3% to +3% at P10/P12, and −4 to −5% at
+  P6 on rush_hour. Entropy coding is 1–3 ms per picture on these clips, so there was little to take off the chain.
+- **The Metal ME lane, 0.96–1.01x on its own at P8–P12 (§6.7), is worth +1 to +19% on top of `a`** once the pipeline
+  is CPU-bound instead of waiting on entropy coding (P10/P12 pedestrian: −2 to −5%).
+- At P4 the same switch is slower (§8.4): there the P cores are the limit.
+
+Defaults chosen from this: inheritance off and the Metal ME lane on (brain off) **from P8 up**; unchanged below
+(P≤5: exact GPU HME, bit-identical to CPU-only; P6–P7: CPU ME). `METALAV1_GPU=0` restores upstream behaviour at every preset
+(CPU-only, inheritance on), `METALAV1_ME_EXACT=1` keeps the exact, bit-identical mode (inheritance on),
+`METALAV1_CDF_INHERIT=1` keeps inheritance with the GPU on; `METALAV1_CDF_INHERIT=0` forces it off at any preset;
+`METALAV1_CDF_INHERIT_OFF_PRESET=N` moves the threshold. P6–P7 stay opt-in because the result there depends on the
+content (+14–20% to −5%).
+
+Check of the shipped defaults (no environment variables) against upstream behaviour, CRF 36, 600 frames, best of 2:
+
+| Clip | Preset | Upstream behaviour (fps) | Default (fps) | Ratio | Bitstream size |
+|---|---|---:|---:|---:|---:|
+| park_joy ×3 | P8 | 120.0 | 136.4 | 1.14x | −1.98% |
+| park_joy ×3 | P12 | 244.9 | 298.5 | 1.22x | −0.44% |
+| pedestrian ×3 | P8 | 208.3 | 220.6 | 1.06x | +1.28% |
+| pedestrian ×3 | P12 | 465.1 | 487.8 | 1.05x | +0.62% |
+| park_joy | P4 | 40.7 | 42.4 | 1.04x | identical bitstream |
+
+### 9.3 What this says about 20x, and about a GPU-resident encoder
+
+- Fastest measured configuration: 284–298 fps (park_joy) to 450–490 fps (pedestrian) at 1080p, at P12 quality.
+  That is 5–8x the fps of SVT P4 on the same clip, at +20% to +70% BD-rate relative to P8. 20x P4's fps would be
+  840–1,280 fps.
+- With the defaults at park_joy P12 the encoder uses 8.3 of 10 cores. Mode decision is ~19 ms of thread time per
+  frame, entropy coding 5.5 ms per frame and strictly serial per picture.
+- If the GPU did all of mode decision, prediction, transform, quantization, reconstruction and ME for free, the CPU
+  would still spend ~7–8 ms per frame on entropy coding and the loop filters on park_joy: a ceiling of roughly
+  700–900 fps on this machine's 6.8 P-core equivalents, before the GPU's own time. The Metal ME lane alone needs
+  0.87 ms per frame back to back (§6.9) and a 1080p plane of inverse transforms 0.3 ms (§6.4); a full encode pass on
+  the GPU is several ms per frame, i.e. a few hundred fps — the same order as the CPU path it would replace.
+  A GPU-resident pass can therefore add to the CPU's throughput (both encoding at once), not multiply it.
+
+---
+
+## Phase 10 — Per-picture gate for entropy-context inheritance at P6–P7 (2026-12-08)
+
+Same machine and build as §9 (3de5803 + working tree); AC power for the BD-rate runs. Twelve Xiph 1080p clips: the
+four of §9 plus the first 300 frames of `ducks_take_off`, `in_to_tree`, `old_town_cross` (50 fps), `riverbed`,
+`station2`, `sunflower`, `tractor`, `blue_sky` (25 fps).
+
+§9.2 left P6–P7 opt-in because turning inheritance off there ranged from +20% to −5% with the content. The gate
+decides per picture, when it enters the closed loop (picture manager), from the picture's own open-loop statistics,
+so the decision is the same in every run: inheritance off iff `norm_me_dist` (mean 64x64 ME distortion, final after
+ME) ≥ 11000 + 750 × (CRF − 24). CRF mode and 8-bit only; otherwise upstream behaviour. Active at the two presets
+below the always-off threshold (P6, P7) when the GPU is on; `METALAV1_CDF_GATE=0` disables it,
+`METALAV1_CDF_GATE_SCALE=<percent>` scales the threshold. With inheriting and non-inheriting pictures mixed, a
+reference stays in the reference list until it is packetized, as upstream does.
+
+Where the threshold comes from: a speed matrix over the 12 clips at CRF 24 and 36 (inheritance on vs off, P6–P12).
+Turning inheritance off paid at P6 where the stream was above roughly 400 kbit per frame (park_joy, crowd_run,
+ducks_take_off, riverbed at both CRFs; in_to_tree, old_town_cross, tractor, blue_sky at CRF 24 only), and the
+threshold separates those cases by ME distortion. That matrix was taken on a machine in use and is noisy (single
+cells off by ±20%), so it was only used for this ranking. **The threshold is fitted on the same 12 clips it is
+evaluated on below; this is not a held-out result.**
+
+### 10.1 BD-rate (`scripts/run_frontier_p10.sh`, 4 CRFs, every stream `dav1d` PASS)
+
+BD PSNR-Y of the gated default against SVT at the same preset (CPU-only, upstream behaviour); `a` = inheritance
+off for every picture, for comparison.
+
+| Clip | P6 gate | P6 `a` | P7 gate |
+|---|---:|---:|---:|
+| park_joy | −0.33% | −0.36% | −0.28% |
+| pedestrian | +0.06% | −0.29% | +0.04% |
+| crowd_run | −0.02% | +0.04% | +0.23% |
+| rush_hour | −0.05% | +0.91% | +0.03% |
+| ducks_take_off | −0.16% | −0.16% | −0.31% |
+| in_to_tree | +0.20% | +0.84% | −0.01% |
+| old_town_cross | −0.53% | −1.07% | −0.73% |
+| riverbed | +0.61% | +0.63% | +0.49% |
+| station2 | 0.00% | +0.19% | 0.00% |
+| sunflower | 0.00% | +0.03% | +0.02% |
+| tractor | +0.02% | −0.34% | +0.08% |
+| blue_sky | +0.09% | +0.21% | +0.15% |
+
+Gate: −0.53% to +0.61%, mean ≈ 0. The fps column of that frontier run is not used: the machine was busy and
+configs measured minutes apart differ by ±10% for identical work.
+
+### 10.2 Speed (`scripts/ab_matrix.py`: variants interleaved, 4 rounds, best wall time; CRF 30)
+
+Ratio to upstream behaviour (`METALAV1_GPU=0`); in brackets the change in bitstream size. `gate` = shipped default,
+`gate + HME` = exact GPU HME also enabled at these presets (`METALAV1_HME_MAX_PRESET=7`), `a` as above. The first
+run was stopped after seven clips (the laptop was discharging on a 30 W charger); the other five are in §10.3.
+
+| Clip | Preset | Upstream fps | gate | gate + HME | `a` |
+|---|---|---:|---:|---:|---:|
+| park_joy | P6 | 73.6 | **1.117** (−1.7%) | 1.109 | 1.112 |
+| park_joy | P7 | 84.2 | **1.135** (−1.9%) | 1.130 | 1.131 |
+| ducks_take_off | P6 | 65.7 | **1.132** (−1.4%) | 1.137 | 1.120 |
+| ducks_take_off | P7 | 66.3 | **1.136** (−1.4%) | 1.107 | 1.115 |
+| crowd_run | P6 | 75.2 | **1.026** (−0.7%) | 1.039 | 1.012 |
+| crowd_run | P7 | 85.8 | **1.096** (−0.7%) | 1.087 | 1.084 |
+| pedestrian | P6 | 102.2 | 1.007 (+0.1%) | 1.003 | 0.990 |
+| pedestrian | P7 | 136.6 | 0.992 (+0.3%) | 0.979 | 1.017 |
+| rush_hour | P6 | 96.8 | 0.996 (0.0%) | 0.973 | 0.963 |
+| rush_hour | P7 | 142.9 | 0.994 (−0.1%) | 0.965 | 1.014 |
+| in_to_tree | P6 | 97.9 | 0.985 (0.0%) | 0.944 | 1.016 |
+| in_to_tree | P7 | 113.9 | 0.994 (0.0%) | 0.952 | 1.018 |
+| old_town_cross | P6 | 112.3 | 0.989 (0.0%) | 0.938 | 1.014 |
+
+- High-bitrate clips: **+3% to +14%** at a BD-rate change of −0.3% to +0.2%. Low-bitrate clips: 0.985–1.007, where
+  the gate keeps (almost) every picture on upstream behaviour; the ~1% is the Metal runtime's start-up on a
+  300-frame encode (2–3 s), not encoding speed.
+- Exact GPU HME at P6–P7 does not help on top (−4 to −6% on the low-bitrate clips, ±1–3% on the others); its
+  default stays at P≤5.
+
+### 10.3 Remaining clips and four held-out clips (100 W charger; same protocol as §10.2, `gate` and `a` only)
+
+Held-out = never used for the threshold: `aspen`, `red_kayak`, `snow_mnt`, `touchdown_pass` (Xiph 1080p 29.97 fps
+4:2:2 sources, first 220 frames converted to 4:2:0 with ffmpeg). BD = BD PSNR-Y of the gated default against SVT at
+the same preset (4 CRFs, `dav1d` PASS); "=" = bitstream identical to upstream at CRF 30.
+
+| Clip | | P6 gate | P7 gate | P6 `a` | P7 `a` | BD P6 gate / `a` | BD P7 gate |
+|---|---|---:|---:|---:|---:|---:|---:|
+| riverbed | fitted | **1.045** | **1.038** | 1.042 | 1.036 | (§10.1) | |
+| station2 | fitted | 0.999 = | 0.979 = | 0.990 | 0.983 | | |
+| sunflower | fitted | 1.015 | 0.990 | 1.018 | 1.001 | | |
+| tractor | fitted | 0.996 | 1.008 | 1.015 | 1.034 | | |
+| blue_sky | fitted | 0.988 | 0.988 | 1.013 | 1.006 | | |
+| old_town_cross | fitted | 0.989 | 1.002 | 1.017 | 1.044 | | |
+| aspen | **held out** | 0.983 | 1.002 | 0.998 | 1.015 | +0.07% / +0.42% | +0.09% |
+| red_kayak | **held out** | **1.037** | **1.033** | 1.031 | 1.043 | +0.38% / +0.49% | +0.32% |
+| snow_mnt | **held out** | 0.982 | 0.991 | 1.016 | 1.053 | +0.10% / **+3.62%** | 0.00% |
+| touchdown_pass | **held out** | 0.999 | 0.996 | 1.009 | 1.015 | −0.11% / −1.29% | −0.30% |
+
+- On the held-out clips the gate fires on one (red_kayak, ME distortion ~29.5k): +3–4% fps for +0.3–0.4% BD-rate.
+  On the other three it keeps upstream behaviour: 0.98–1.00 (start-up of the Metal runtime on a 2 s encode; the
+  station2 rows show the same 0–2% with byte-identical output) at |BD| ≤ 0.3%.
+- It avoids a real loss: forcing inheritance off on snow_mnt costs +3.6% BD-rate at P6. It also passes up small
+  gains (`a` is +1–5% faster on several low-bitrate clips at P7, and better in BD-rate on touchdown_pass).
+- Net for P6–P7 over 16 clips: +3% to +14% on the five clips where the gate fires, −2% to +1.5% elsewhere.
+
+### 10.4 The always-off default at P8–P12 on the held-out clips
+
+Shipped defaults (inheritance off + Metal ME) against SVT at the same preset; single timed run per CRF (fps ±5%).
+
+| Clip | P8 fps ratio / BD | P10 fps ratio / BD | P12 fps ratio / BD |
+|---|---:|---:|---:|
+| aspen | 1.03 / −0.65% | 1.00 / −2.1% | 0.97 / −3.6% |
+| red_kayak | 1.09 / +0.11% | 1.07 / +0.8% | 1.08 / +0.8% |
+| snow_mnt | 0.99 / **+2.76%** | 0.95 / +0.1% | 0.99 / −0.3% |
+| touchdown_pass | 1.04 / −3.0% | 1.04 / −0.9% | 1.06 / −1.8% |
+
+(BD columns at P10/P12 are differences of two BD-rates against SVT P8.) Three of four are neutral to positive; on
+snow_mnt (static, grainy, 59–746 kbit per frame between CRF 42 and 24) P8 loses 2.8% BD-rate for no speed. Gating P8
+with the P6–P7 rule removes that loss (−0.05%) but its ME-distortion predictor cannot tell snow_mnt (10.9k) from
+touchdown_pass (11.4k) or pedestrian (9.6k), which gain; a better predictor of bits per frame is the open item.
+
+---
+
+## Phase 11 — ARM64 Bit-Exact Kernels, Lock-Free GPU Runtime, TPL EOB Gate & Stock v4.3.1 Head-to-Head (2026-12-08)
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1 (Darwin 27.2.0), Apple Clang 21.0.0 (`clang-2100.3.25.1`),
+Release + ThinLTO + `-mcpu=native` on **both** pristine stock upstream SVT-AV1 `v4.3.1` (`-DMETALAV1_ENABLE=OFF`)
+and MetalAV1 (`-DMETALAV1_ENABLE=ON`), buffered input (`--allow-mmap-file 0`). All 8/8 CTest suites pass
+(incl. `metalav1_hme_exact` 82,158/82,158 window searches and `metalav1_decoder_match` `libdav1d` byte-exact);
+every frontier bitstream verified `dav1d PASS`.
+
+Changes measured here:
+1. **Bit-exact ARM64 entropy coding & mode decision:** branchless range coder (`svt_od_ec_encode_cdf_q15`,
+   `svt_od_ec_encode_bool_q15`, `svt_od_ec_encode_bool_eq_q15`), 4-lane NEON branchless `update_cdf` for `nsymbs=4`,
+   compacted non-zero AC forward sign pass in `av1_write_coeffs_txb_1d`, ARM64 NEON `vqtbl4q_u8` port of
+   AVX-512 `cost_coeffs_mid_raster_2d` (`eob >= 18`), and truly branchless `update_coeff_simple` in RDOQ (`full_loop.c`).
+2. **Lock-free GPU runtime & lazy Metal init:** 4-slot thread-local frame caches with `retired` atomic flag in
+   `SvtMetalMePipeline::fetch_sb_me` (eliminated ~50% of P12 `__psynch_mutexwait`) and `ExactHme::lookup` (with
+   per-SB sequential cursor + stats-guarded atomics; eliminated `metalav1_hme_lookup` from top-15 P4 profile).
+   Defaulted exact HME stage-2 (L1) off for encoder runs (`METALAV1_HME_L1=1` opt-in; on M4 stage-2 had ~95%
+   `gpu not ready` and regressed P4 by −4.5%). Split env init from Metal device/PSO creation so presets with no GPU
+   stage pay zero Metal startup overhead.
+3. **Shader optimization (`svt_open_loop_me.metal`):** fused single-pass `zz_sad` + `hme_sad` + per-8×8 `max_s8`
+   (eliminating a redundant 64×64 global read pass and 2 barriers) + double-buffered `tg_half64` (2× fewer search
+   barriers): `metalav1_bench_svt_me` improved `1.003 → 0.981 ms/frame` (1,019 fps GPU-ME capacity).
+4. **Mini-GOP TPL EOB CDF inheritance gate (`src_ops_process.c` / `enc_mode_config.c`):** accumulates TPL quantized
+   `eob / coeff_slots × 10000` per mini-GOP (deterministic, resolution/bit-depth/RC-mode invariant). Fitted on the
+   12 original clips: `2200` at P6–P7, `750` at P8–P9; P10–P13 stay always-off (where `snow_mnt` has ~0% BD delta).
+   Opt-in wider GPU ME quality mode `METALAV1_ME_QUALITY=1` (`me>=8x4`, `l1>=6x3`).
+5. **Guarded `full_loop.c` RDOQ check** (`#ifdef METALAV1_ENABLE`), confirming byte-identical output between
+   pristine stock SVT-AV1 `v4.3.1` and MetalAV1 P4 / CPU-only encodes.
+
+### 11.1 Head-to-Head vs Pristine Stock Upstream SVT-AV1 `v4.3.1` (3 Interleaved Rounds, Best Wall Time, CRF 30)
+
+| Clip | Split | Preset | Stock v4.3.1 (fps) | MetalAV1 (fps) | Speedup | Size / Bitstream |
+|---|---|---|---:|---:|---:|---|
+| `real_park_joy_1080p` | fitted | P4 | 42.1 | **44.9** | **1.065x** | IDENTICAL (`c91a8dfe`) |
+| `real_park_joy_1080p` | fitted | P6 | 72.9 | **82.7** | **1.135x** | −1.71% |
+| `real_park_joy_1080p` | fitted | P8 | 104.5 | **124.8** | **1.195x** | −1.81% |
+| `real_park_joy_1080p` | fitted | P10 | 199.5 | **247.1** | **1.238x** | −1.07% |
+| `real_park_joy_1080p` | fitted | P12 | 212.0 | **263.5** | **1.243x** | −0.39% |
+| `crowd_run_1080p50` | fitted | P4 | 46.7 | **49.2** | **1.054x** | IDENTICAL (`717f5b26`) |
+| `crowd_run_1080p50` | fitted | P6 | 74.9 | **77.7** | **1.038x** | −0.73% |
+| `crowd_run_1080p50` | fitted | P8 | 107.6 | **125.3** | **1.164x** | −2.22% |
+| `crowd_run_1080p50` | fitted | P10 | 215.8 | **264.7** | **1.227x** | −4.15% |
+| `crowd_run_1080p50` | fitted | P12 | 226.7 | **285.0** | **1.257x** | −2.74% |
+| `real_pedestrian_1080p` | fitted | P4 | 63.2 | **65.7** | **1.040x** | IDENTICAL (`0e81e7d2`) |
+| `real_pedestrian_1080p` | fitted | P6 | 102.0 | 99.8 | 0.978x | IDENTICAL (`db99a45f`) |
+| `real_pedestrian_1080p` | fitted | P8 | 205.4 | **207.6** | **1.011x** | −0.05% |
+| `real_pedestrian_1080p` | fitted | P10 | 390.0 | **408.7** | **1.048x** | −0.21% |
+| `real_pedestrian_1080p` | fitted | P12 | 409.5 | **439.8** | **1.074x** | +0.00% |
+| `snow_mnt_1080p` | **held out** | P4 | 91.6 | **92.5** | **1.010x** | IDENTICAL (`725a400b`) |
+| `snow_mnt_1080p` | **held out** | P6 | 133.2 | 133.1 | 0.999x | IDENTICAL (`d0ec83c8`) |
+| `snow_mnt_1080p` | **held out** | P8 | 214.4 | 199.6 | 0.931x | +0.37% |
+| `snow_mnt_1080p` | **held out** | P10 | 435.8 | **438.9** | **1.007x** | −0.56% |
+| `snow_mnt_1080p` | **held out** | P12 | 471.9 | **483.8** | **1.025x** | −0.08% |
+| `red_kayak_1080p` | **held out** | P4 | 46.4 | **47.7** | **1.028x** | IDENTICAL (`24e07bbf`) |
+| `red_kayak_1080p` | **held out** | P6 | 91.8 | **95.6** | **1.041x** | −0.32% |
+| `red_kayak_1080p` | **held out** | P8 | 148.6 | **162.6** | **1.094x** | −0.38% |
+| `red_kayak_1080p` | **held out** | P10 | 257.8 | **295.0** | **1.144x** | −0.21% |
+| `red_kayak_1080p` | **held out** | P12 | 278.0 | **310.6** | **1.117x** | +0.29% |
+
+### 11.2 CPU Work (`tools/pe_time`, CRF 30, Stock v4.3.1 vs MetalAV1 CPU-Only vs MetalAV1 Default)
+
+| Clip | Preset | Stock v4.3.1 (instr / cycles) | MetalAV1 CPU-Only (bit-exact) | MetalAV1 Default (GPU) | Cycles Saved |
+|---|---|---:|---:|---:|---:|
+| `real_park_joy_1080p` | P4 | 589.4G / 157.2G | 578.6G / 155.3G (−1.2%) | **498.7G / 140.8G** | **−10.4%** (identical md5) |
+| `real_park_joy_1080p` | P8 | 208.6G / 60.9G | 202.7G / 59.2G (−2.8%) | **176.0G / 54.5G** | **−10.5%** |
+| `real_park_joy_1080p` | P12 | 97.7G / 28.8G | 97.1G / 28.2G (−2.1%) | **79.8G / 25.1G** | **−12.8%** |
+| `real_pedestrian_1080p` | P4 | 617.4G / 162.7G | 614.4G / 163.2G (+0.3%) | **537.5G / 149.7G** | **−8.0%** (identical md5) |
+| `real_pedestrian_1080p` | P8 | 160.3G / 47.6G | 157.0G / 47.3G (−0.6%) | **128.2G / 40.9G** | **−14.1%** |
+| `real_pedestrian_1080p` | P12 | 76.6G / 24.3G | 75.8G / 24.0G (−1.2%) | **59.1G / 21.5G** | **−11.5%** |
+
+### 11.3 4-CRF BD-Rate Impact of TPL EOB Gate & Opt-In `METALAV1_ME_QUALITY=1` (`frontier.py`, all `dav1d PASS`)
+
+| Clip | Preset | Old Always-Off BD PSNR-Y | TPL EOB Gate (`750`) BD PSNR-Y | + `ME_QUALITY=1` BD PSNR-Y / SSIM-dB / XPSNR-Y |
+|---|---|---:|---:|---:|
+| `snow_mnt_1080p` (held out) | P8 | +2.76% | **+0.71%** (−74% loss) | **+0.57% / +0.39% / +1.32%** |
+| `red_kayak_1080p` (held out) | P8 | +0.11% | **−0.13%** | **−1.06% / −0.51% / −0.61%** |
+| `touchdown_pass_1080p` (held out) | P8 | −3.01% | −1.57% | **−2.47% / −2.24% / −1.59%** |
+| `real_park_joy_1080p` | P8 | −0.07% | **−0.07%** | **−0.47% / −0.46% / −0.03%** |
+| `real_pedestrian_1080p` | P8 | +0.61% | **−0.00%** | **−0.73% / −0.50% / −0.41%** |
+| `crowd_run_1080p50` | P10 | −1.60% | **−1.60%** | **−5.17% / −7.14% / −6.81%** (`1.230x` equal-quality) |
+

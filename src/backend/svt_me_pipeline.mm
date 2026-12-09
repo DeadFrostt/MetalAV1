@@ -235,11 +235,48 @@ struct FrameSlot {
     bool                       submitted = false;
     bool                       failed    = false;
     std::atomic<bool>          ready{false};
+    std::atomic<bool>          retired{false};
 
     FrameSlot() {
         std::memset(ref_map, -1, sizeof(ref_map));
     }
 };
+
+struct TlMeSlotCache {
+    static constexpr size_t kCap = 4;
+    struct Entry {
+        const void*                owner = nullptr;
+        uint64_t                   pic   = ~0ull;
+        std::shared_ptr<FrameSlot> slot;
+    };
+    Entry  entries[kCap];
+    size_t next = 0;
+
+    FrameSlot* find(const void* owner, uint64_t pic) {
+        for (auto& e : entries) {
+            if (e.owner == owner && e.pic == pic && e.slot) {
+                if (!e.slot->retired.load(std::memory_order_acquire)) {
+                    return e.slot.get();
+                }
+                e.slot.reset();
+                e.owner = nullptr;
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    FrameSlot* insert(const void* owner, uint64_t pic, std::shared_ptr<FrameSlot> s) {
+        Entry& e = entries[next];
+        next     = (next + 1u) & (kCap - 1u);
+        e.owner  = owner;
+        e.pic    = pic;
+        e.slot   = std::move(s);
+        return e.slot.get();
+    }
+};
+
+thread_local TlMeSlotCache tl_me_slots;
 
 class SvtMetalMePipeline {
 public:
@@ -249,29 +286,41 @@ public:
     }
 
     bool is_enabled() {
-        ensure_initialized();
-        return enabled_.load(std::memory_order_acquire);
+        ensure_env_initialized();
+        return gpu_allowed_.load(std::memory_order_acquire);
     }
 
     void configure(int enc_mode) {
-        ensure_initialized();
-        // Fast presets: brain off by default (measured 3-5% slower at P10/P12); env always wins.
-        preset_brain_off_.store(!brain_env_set_ && enc_mode >= 10, std::memory_order_release);
+        ensure_env_initialized();
+        // Fast presets (>= 8): once entropy-context inheritance is off (metalav1_cdf_inherit() in SVT's
+        // enc_mode_config.c) the encoder is CPU-bound instead of waiting on entropy coding, and the Metal
+        // ME lane becomes a net win (BENCHMARKS section 9), so it is the default there. The brain stays
+        // off (measured 3-5% slower at P10/P12). Environment variables always win.
+        const char* env_inh = std::getenv("METALAV1_CDF_INHERIT");
+        const char* env_off = std::getenv("METALAV1_CDF_INHERIT_OFF_PRESET");
+        const int   off_preset  = env_off ? std::atoi(env_off) : 8;
+        const bool  inherit_off = env_inh ? std::atoi(env_inh) == 0
+                                          : (gpu_allowed_.load(std::memory_order_acquire) && !me_exact_env_set_ &&
+                                             enc_mode >= off_preset);
+        if (!me_exact_env_set_ && enc_mode >= 8 && inherit_off) approx_me_ = true;
+        preset_brain_off_.store(!brain_env_set_ && enc_mode >= 8, std::memory_order_release);
         metalav1_hme_configure(enc_mode);
     }
 
     int brain_level() {
-        ensure_initialized();
-        if (!enabled_.load(std::memory_order_acquire) || pso_brain_ == nil) return 0;
+        ensure_env_initialized();
+        if (!gpu_allowed_.load(std::memory_order_acquire)) return 0;
         if (preset_brain_off_.load(std::memory_order_acquire)) return 0;
         // The brain changes encoder decisions; by default it only runs alongside the approximate ME
         // (METALAV1_ME_EXACT=0), so default encodes stay identical to CPU-only SVT-AV1.
         if (!brain_env_set_ && !approx_me_) return 0;
+        ensure_metal_initialized();
+        if (!enabled_.load(std::memory_order_acquire) || pso_brain_ == nil) return 0;
         return brain_level_.load(std::memory_order_acquire);
     }
 
     uint32_t brain_mask() {
-        ensure_initialized();
+        ensure_env_initialized();
         return brain_mask_.load(std::memory_order_acquire);
     }
 
@@ -326,8 +375,8 @@ public:
     }
 
     uint32_t md_thread_boost() {
-        ensure_initialized();
-        if (!enabled_.load(std::memory_order_acquire)) return 0;
+        ensure_env_initialized();
+        if (!gpu_allowed_.load(std::memory_order_acquire)) return 0;
         if (const char* env_b = std::getenv("METALAV1_MD_BOOST")) {
             int v = std::atoi(env_b);
             return v > 0 ? static_cast<uint32_t>(v) : 0u;
@@ -336,10 +385,14 @@ public:
     }
 
     int submit_frame_async(const MetalAv1FrameMeRequest* req) {
-        ensure_initialized();
+        ensure_env_initialized();
         // The approximate GPU ME (a different search from SVT-AV1's, which costs BD-rate) only runs
-        // when explicitly requested with METALAV1_ME_EXACT=0.
-        if (!approx_me_ || !enabled_.load(std::memory_order_acquire) || !req || req->num_refs == 0) {
+        // when explicitly requested with METALAV1_ME_EXACT=0 or at fast presets (configure()).
+        if (!approx_me_ || !gpu_allowed_.load(std::memory_order_acquire) || !req || req->num_refs == 0) {
+            return 0;
+        }
+        ensure_metal_initialized();
+        if (!enabled_.load(std::memory_order_acquire)) {
             return 0;
         }
 
@@ -607,7 +660,7 @@ public:
             for (uint32_t r = 0; r < req->num_refs && !(prof_skip & 4u); ++r) {
                 const auto& rd          = req->refs[r];
                 const uint32_t rows_eff = req->sub_sad ? 32u : 64u;
-                const TgLayout tg       = compute_hme_tg_layout(64u, rows_eff, rd.me_rx, rd.me_ry, max_tg_mem_, 3584);
+                const TgLayout tg       = compute_hme_tg_layout(64u, rows_eff, rd.me_rx, rd.me_ry, max_tg_mem_, 3712);
                 const int32_t  pad      = std::min(63, std::max(0, static_cast<int32_t>(ref_planes[r].full->border) - 1));
 
                 const NSUInteger pu_byte_off   = static_cast<NSUInteger>(r) * num_sbs * METALAV1_SVT_SB64_PU_COUNT * sizeof(uint32_t);
@@ -686,12 +739,17 @@ public:
         uint64_t       hme_sad[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST],
         int16_t        hme_sc_x[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST],
         int16_t        hme_sc_y[METALAV1_SVT_MAX_LISTS][METALAV1_SVT_MAX_REFS_PER_LIST]) {
-        std::shared_ptr<FrameSlot> slot;
-        {
-            std::lock_guard<std::mutex> lock(slots_mtx_);
-            auto it = active_slots_.find(picture_number);
-            if (it == active_slots_.end()) return 0;
-            slot = it->second;
+        if (!approx_me_ || !enabled_.load(std::memory_order_acquire)) return 0;
+        FrameSlot* slot = tl_me_slots.find(this, picture_number);
+        if (!slot) {
+            std::shared_ptr<FrameSlot> sp;
+            {
+                std::lock_guard<std::mutex> lock(slots_mtx_);
+                auto it = active_slots_.find(picture_number);
+                if (it == active_slots_.end()) return 0;
+                sp = it->second;
+            }
+            slot = tl_me_slots.insert(this, picture_number, std::move(sp));
         }
 
         if (sb_index >= slot->num_sbs) return 0;
@@ -765,8 +823,11 @@ public:
     }
 
     bool intra_part_enabled() {
-        ensure_initialized();
-        return intra_part_env_ && enabled_.load(std::memory_order_acquire) && pso_intra_part_ != nil;
+        if (!intra_part_env_) return false;
+        ensure_env_initialized();
+        if (!gpu_allowed_.load(std::memory_order_acquire)) return false;
+        ensure_metal_initialized();
+        return enabled_.load(std::memory_order_acquire) && pso_intra_part_ != nil;
     }
 
     int submit_intra_part(uint64_t pic, const MetalAv1PlaneDesc* src, uint32_t sbs_x, uint32_t sbs_y) {
@@ -842,6 +903,7 @@ public:
     }
 
     void release_frame(uint64_t picture_number) {
+        if (!approx_me_) return;
         std::shared_ptr<FrameSlot> removed;
         {
             std::lock_guard<std::mutex> lock(slots_mtx_);
@@ -850,6 +912,9 @@ public:
                 removed = std::move(it->second);
                 active_slots_.erase(it);
             }
+        }
+        if (removed) {
+            removed->retired.store(true, std::memory_order_release);
         }
     }
 
@@ -896,7 +961,14 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(slots_mtx_);
+            for (auto& kv : active_slots_) {
+                if (kv.second) kv.second->retired.store(true, std::memory_order_release);
+            }
             active_slots_.clear();
+        }
+        for (auto& e : tl_me_slots.entries) {
+            e.slot.reset();
+            e.owner = nullptr;
         }
         {
             std::lock_guard<std::mutex> lock(cache_mtx_);
@@ -916,15 +988,17 @@ private:
     SvtMetalMePipeline() = default;
     ~SvtMetalMePipeline() { shutdown(); }
 
-    void ensure_initialized() {
-        std::call_once(init_once_, [this]() {
+    void ensure_env_initialized() {
+        std::call_once(env_init_once_, [this]() {
             const char* env_gpu = std::getenv("METALAV1_GPU");
             if (env_gpu && std::atoi(env_gpu) == 0) {
-                enabled_.store(false, std::memory_order_release);
+                gpu_allowed_.store(false, std::memory_order_release);
                 return;
             }
+            gpu_allowed_.store(true, std::memory_order_release);
 
             if (const char* env_ex = std::getenv("METALAV1_ME_EXACT")) {
+                me_exact_env_set_ = true;
                 approx_me_ = std::atoi(env_ex) == 0;
             }
             if (const char* env_br = std::getenv("METALAV1_BRAIN")) {
@@ -947,38 +1021,57 @@ private:
                     vt_me_enabled_.store(true, std::memory_order_release);
                 }
             }
+        });
+    }
 
+    void ensure_metal_initialized() {
+        ensure_env_initialized();
+        if (!gpu_allowed_.load(std::memory_order_acquire)) return;
+        std::call_once(init_once_, [this]() {
             @autoreleasepool {
                 device_ = MTLCreateSystemDefaultDevice();
-                if (device_ == nil) return;
+                if (device_ == nil) {
+                    gpu_allowed_.store(false, std::memory_order_release);
+                    return;
+                }
 
                 max_tg_mem_ = static_cast<size_t>([device_ maxThreadgroupMemoryLength]);
                 std::string lib_path = resolve_svt_metallib_path();
                 if (lib_path.empty()) {
                     std::fprintf(stderr, "[MetalAV1] Warning: metalav1_kernels.metallib not found; falling back to CPU ME.\n");
+                    gpu_allowed_.store(false, std::memory_order_release);
                     return;
                 }
 
                 NSError* err = nil;
                 NSURL* url   = [NSURL fileURLWithPath:[NSString stringWithUTF8String:lib_path.c_str()]];
                 library_     = [device_ newLibraryWithURL:url error:&err];
-                if (library_ == nil) return;
+                if (library_ == nil) {
+                    gpu_allowed_.store(false, std::memory_order_release);
+                    return;
+                }
 
                 id<MTLFunction> fn_hme   = [library_ newFunctionWithName:@"svt_hme_search_u8"];
                 id<MTLFunction> fn_sb64  = [library_ newFunctionWithName:@"svt_me_sb64_multip_u8"];
                 id<MTLFunction> fn_brain = [library_ newFunctionWithName:@"svt_gpu_brain_u8"];
                 id<MTLFunction> fn_ipart = [library_ newFunctionWithName:@"svt_intra_part_costs_u8"];
-                if (fn_ipart != nil) {
+                if (fn_ipart != nil && intra_part_env_) {
                     pso_intra_part_ = [device_ newComputePipelineStateWithFunction:fn_ipart error:&err];
                 }
-                if (fn_hme == nil || fn_sb64 == nil) return;
+                if (fn_hme == nil || fn_sb64 == nil) {
+                    gpu_allowed_.store(false, std::memory_order_release);
+                    return;
+                }
 
                 pso_hme_  = [device_ newComputePipelineStateWithFunction:fn_hme error:&err];
                 pso_sb64_ = [device_ newComputePipelineStateWithFunction:fn_sb64 error:&err];
-                if (fn_brain != nil) {
+                if (fn_brain != nil && (brain_env_set_ || !preset_brain_off_.load(std::memory_order_acquire))) {
                     pso_brain_ = [device_ newComputePipelineStateWithFunction:fn_brain error:&err];
                 }
-                if (pso_hme_ == nil || pso_sb64_ == nil) return;
+                if (pso_hme_ == nil || pso_sb64_ == nil) {
+                    gpu_allowed_.store(false, std::memory_order_release);
+                    return;
+                }
 
                 void* dev_ptr      = (__bridge void*)device_;
                 memory_            = std::make_unique<metalav1::MemoryManager>(dev_ptr);
@@ -1115,7 +1208,7 @@ private:
                 const int32_t  ref_rx   = std::min(rd.me_rx, 6);
                 const int32_t  ref_ry   = std::min(rd.me_ry, 4);
                 const uint32_t rows_eff = req.sub_sad ? 32u : 64u;
-                const TgLayout tg       = compute_hme_tg_layout(64u, rows_eff, ref_rx, ref_ry, max_tg_mem_, 3584);
+                const TgLayout tg       = compute_hme_tg_layout(64u, rows_eff, ref_rx, ref_ry, max_tg_mem_, 3712);
                 const int32_t  pad      = std::min(63, std::max(0, static_cast<int32_t>(ref_fulls[r]->border) - 1));
 
                 const NSUInteger pu_byte_off   = static_cast<NSUInteger>(r) * num_sbs * METALAV1_SVT_SB64_PU_COUNT * sizeof(uint32_t);
@@ -1221,11 +1314,14 @@ private:
         return entry;
     }
 
+    std::once_flag                                       env_init_once_;
     std::once_flag                                       init_once_;
+    std::atomic<bool>                                    gpu_allowed_{false};
     std::atomic<bool>                                    enabled_{false};
     std::atomic<bool>                                    vt_me_enabled_{false};
     std::atomic<int>                                     brain_level_{0};
     bool                                                 approx_me_ = false;  // METALAV1_ME_EXACT=0
+    bool                                                 me_exact_env_set_ = false;
     std::atomic<uint32_t>                                brain_mask_{0x27u};
     id<MTLDevice>                                        device_    = nil;
     id<MTLLibrary>                                       library_   = nil;

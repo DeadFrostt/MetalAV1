@@ -10,6 +10,8 @@
 #include "definitions.h"
 #include "inv_transforms.h"
 #include "common_dsp_rtcd.h"
+#include "aom_dsp_rtcd.h"
+#include "common_utils.h"
 
 #include "metalav1/svt_recon_ref.h"
 
@@ -276,4 +278,41 @@ void mav1_ref_intra_edge_prep(uint16_t* above, uint16_t* left, int corner, int a
         if (n_up_above) svt_av1_upsample_intra_edge_high_c(above, n_up_above, bd);
         if (n_up_left) svt_av1_upsample_intra_edge_high_c(left, n_up_left, bd);
     }
+}
+
+/* ---- RDOQ context kernel (TX_CLASS_2D contexts of the first rows of a transform block) ---- */
+
+/* Declared in aom_dsp_rtcd.h under METALAV1_ENABLE, which is only defined inside the SVT-AV1 build. */
+void svt_av1_get_nz_map_contexts_2d_rows_neon(const uint8_t* const levels, const TxSize tx_size, const int32_t rows,
+                                              int8_t* const coeff_contexts);
+
+int mav1_ref_txb_size(int tx_size, int* width, int* height) {
+    if (tx_size < 0 || tx_size >= TX_SIZES_ALL) {
+        return 0;
+    }
+    *width  = get_txb_wide((TxSize)tx_size);
+    *height = get_txb_high((TxSize)tx_size);
+    return 1;
+}
+
+int mav1_ref_nz_ctx_2d_rows(const uint8_t* levels_wxh, int tx_size, int rows, int8_t* out_c, int8_t* out_simd) {
+    /* levels_buf as svt_av1_txb_init_levels() leaves it: width x height levels, TX_PAD_HOR zero columns to
+       the right of every row and zero rows below. */
+    DECLARE_ALIGNED(32, uint8_t, levels_buf[TX_PAD_2D]);
+    int width, height;
+    if (!mav1_ref_txb_size(tx_size, &width, &height) || rows < 1 || rows > height) {
+        return -1;
+    }
+    memset(levels_buf, 0, sizeof(levels_buf));
+    uint8_t* const levels = set_levels(levels_buf, width, height);
+    for (int r = 0; r < height; ++r) {
+        memcpy(levels + r * (width + TX_PAD_HOR), levels_wxh + r * width, (size_t)width);
+    }
+    svt_av1_get_nz_map_contexts_2d_rows_c(levels, (TxSize)tx_size, rows, out_c);
+    svt_av1_get_nz_map_contexts_2d_rows_neon(levels, (TxSize)tx_size, rows, out_simd);
+    int diff = 0;
+    for (int i = 0; i < rows * width; ++i) {
+        diff += out_c[i] != out_simd[i];
+    }
+    return diff;
 }

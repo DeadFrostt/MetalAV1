@@ -38,6 +38,16 @@ void mav1_ref_intra_edge_prep(uint16_t* above, uint16_t* left, int corner, int a
                               int strength_left, int n_filt_above, int n_filt_left, int n_up_above, int n_up_left,
                               int bd, int impl);
 
+// Coded size of a transform block (64-point sizes are coded as 32). Returns 0 for an invalid tx_size.
+int mav1_ref_txb_size(int tx_size, int* width, int* height);
+
+// RDOQ context kernel: TX_CLASS_2D coefficient contexts of the first rows rows of a block whose
+// levels (width x height, row-major, no padding) are levels_wxh. Runs SVT's C kernel into out_c and
+// the NEON kernel MetalAV1 adds (svt_av1_get_nz_map_contexts_2d_rows_neon) into out_simd, both at
+// least 32x32 bytes and 32-byte aligned. Returns the number of differing entries among the first
+// rows * width, or -1 for invalid arguments.
+int mav1_ref_nz_ctx_2d_rows(const uint8_t* levels_wxh, int tx_size, int rows, int8_t* out_c, int8_t* out_simd);
+
 #ifdef __cplusplus
 }
 #endif

@@ -48,6 +48,19 @@ Always build with Apple Clang (`/usr/bin/clang`, `/usr/bin/clang++`) and the act
   `docs/BENCHMARKS.md`. If an idea doesn't pan out, record it under "Rejected Approaches" in `docs/ROADMAP.md` —
   negative results are valuable.
 
+## Benchmarking another Mac
+
+Measurements from chips other than the base M4 are very welcome (issue #3). With the build and the two Xiph clips
+in place, `scripts/bench_chip.sh` records the machine, runs the tests and the A/B of every exact GPU path against
+CPU-only SVT-AV1, and prints a report to paste into `docs/BENCHMARKS.md` §7.5. Plug the Mac in, close other apps,
+and attach the `build/bench_chip/<timestamp>/` directory to the issue.
+
+## Without a Mac
+
+`tools/host_emu` builds SVT-AV1 with the MetalAV1 hooks on Linux (or any host) with a CPU stand-in for the GPU, so
+changes to the SVT-side integration of the exact offloads can be checked for byte-identical output there
+(`tools/host_emu/verify_emu.sh`). Metal kernels themselves still need a Mac.
+
 ## Pull requests
 
 - Keep PRs focused; describe what changed, how it was verified, and the measured effect.

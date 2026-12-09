@@ -94,6 +94,24 @@ Goal: on base M4, beat SVT-AV1's speed/BD-rate frontier — target P4-level BD-r
 BD-rate. Rationale: Phase 6 measurements show GPU offload into SVT caps at ~1.1–1.3x at fast presets and a full
 GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at slow/medium presets.
 
+**Milestone status (issue #4, 2026-12-07)** — target: P4-level BD-rate at ~1.5x SVT P4 fps on a base M4.
+
+| Item | State | Measured / expected |
+|---|---|---|
+| Bit-exact GPU ME (7.2b) | pre-HME + HME L0 on GPU (measured 1.04–1.11x at P4); HME L1 stage 2 and off-thread enumeration implemented, verified byte-exact in the host emulator, **not yet measured on Apple Silicon**; integer full-pel search not started | ME was ~26% of P4 CPU → ≤ ~1.35x if all of it left the CPU |
+| Exact TPL / LR / CDEF offload (7.3) | CDEF exact but slower (critical path, opt-in); LR not started (same critical-path problem); TPL not started (closed-loop over TPL's own recon, ~700 lines of SVT logic, ≤ 2% of P4 CPU) | together ≤ ~8% of P4 CPU → ≤ ~1.09x |
+| Re-measure frontier, publish | tooling ready: `scripts/bench_chip.sh` (A/B of every exact path, md5-checked) and `scripts/run_frontier_p7.sh` | — |
+
+| Fast presets (7.5) | entropy-context inheritance off + Metal ME lane, default from P8 | equal-quality 1.15–1.28x on high-bitrate clips, 0.97–1.07x on low-bitrate clips at P8–P12 (BENCHMARKS §9.2) |
+| Exact CPU work in mode decision (7.4) | RDOQ with precomputed contexts enabled on Arm (NEON kernel added; default on) | measured 1.01–1.02x on its own; with exact HME 1.035–1.064x at P4, 1.02–1.03x at P6 (BENCHMARKS §8.5) |
+
+Both ceilings multiply to well under 1.5x: with exact HME on, mode decision is 75.6% of busy P4 CPU (BENCHMARKS
+§7.4). 1.5x at equal quality therefore needs mode-decision CPU time to drop as well — the profile's single hottest
+leaf is `svt_aom_quantize_inv_quantize` (18.3%), an exact (bitstream-neutral) CPU target — or a different quality
+trade (e.g. a faster preset whose BD-rate loss is bought back elsewhere), which the frontier metric already scores.
+Next measurements, in order: `scripts/bench_chip.sh` on the M4 (does stage 2 arrive before ME reaches the blocks;
+does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
+
 - [x] 7.1 Equal-quality speedup metric in `scripts/frontier.py` + baseline map (BENCHMARKS §7.1): MetalAV1 is ~1.0x (0.84–1.04x) at equal quality today.
 - [x] 7.2a ME divergence measured (`METALAV1_ME_VERIFY`, BENCHMARKS §7.2): GPU MVs differ from SVT on 23–50% of partitions; HME centres on 43–54% of refs.
 - [~] 7.2b **Bit-exact GPU port of SVT's open-loop ME.** Part 1 done (2026-12-06): **exact GPU pre-HME + HME level 0**
@@ -109,9 +127,27 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
   at 0.00% BD-rate change** (identical md5); P6/P8 neutral, P10 −9% (job enumeration on the serial PD thread), so the
   default is on at P≤5 only. Tests: `metalav1_hme_exact` (57k window searches vs SVT C and NEON, 0 mismatches) and
   `metalav1_exact_me_encode` (encodes at P2/P4/P6/P10 byte-identical to CPU-only).
-  Remaining: HME L1 and the integer full-pel search (data-dependent windows — needs a second GPU pass or
-  CPU-side prediction), TF (MCTF) ME and the dg-detector's L0 search through the same lookup, enumeration off the PD
-  thread (unlocks P6+), kernel register blocking (est. ~2x: rows reused across vertical positions).
+  Part 2 (2026-12-07): **exact GPU HME level 1** as a second GPU stage. Level-1 windows are centred on level-0
+  results, so they are planned once stage 1 is back: the runtime (now platform independent,
+  `src/backend/svt_exact_hme_core.cpp`; Metal executor in `svt_exact_hme.mm`) runs a per-picture planner on its own
+  worker thread that replays SVT's `prehme_b64()` / `hme_level0_b64()` — the same functions, on a copy of the ME
+  context, with the level-0 searches answered from stage 1 and the zero-motion state cached by the enumeration — and
+  records the searches `hme_level1_b64()` makes instead of running them. Those are submitted as stage 2 to a 32x32
+  variant of the kernel (`svt_sad_loop_u8_w32`); `hme_level_1_dedup()` looks them up like level 0. Release waits for
+  a running planner, so it never touches a picture after its ME completed. Verified without a Mac by the host emulator
+  (`tools/host_emu`, CPU executor): P2/P4/P5/P6 encodes byte-identical, and with `METALAV1_HME_WAIT=1` **100% of
+  level-1 searches predicted** (0 misses; e.g. 19,120 of 19,120 on a 540p clip at P4). Needs on-device measurement:
+  stage-2 latency vs. when ME reaches each block (`L1 ... gpu not ready` in `METALAV1_STATS=1`), and end-to-end fps.
+  Also (opt-in, `METALAV1_HME_ASYNC=1`): **stage-1 enumeration off the picture-decision thread.** The PD hook only
+  snapshots the PCS (shallow copy, so the worker sees exactly what the synchronous hook would) and the ME context; the
+  enumeration, its zero-motion SADs and the submission run on the runtime's worker thread, under the same
+  never-after-release rule as the planner. Emulator: byte-identical at P2–P6 with 0, 3 and 30 ms of simulated GPU
+  latency, 100% predicted with `METALAV1_HME_WAIT=1`, ASan-clean. It trades PD-thread time for later GPU results (ME
+  may reach a block first and run it on the CPU), so it is the candidate for P6+ but stays off until measured
+  (`scripts/bench_chip.sh` A/Bs it).
+  Remaining: the integer full-pel search (85-partition SADs around the final HME centre: a third stage planned from
+  the level-1 results the same way), HME level 2 (full resolution; P≤1 only), TF (MCTF) ME and the dg-detector's L0
+  search through the same lookup, kernel register blocking (est. ~2x: rows reused across vertical positions).
 - [~] 7.3 Exact (quality-neutral) GPU offload of TPL / loop-restoration stats / CDEF search. Re-profiled with exact HME
   on (BENCHMARKS §7.4): these stages are now only 8.3% of busy CPU at P4 (CDEF 3.7%, LR 2.6%, TPL 2.0%), mode
   decision is 75.6%.
@@ -122,9 +158,141 @@ GPU-resident encoder is a multi-month, uncertain build; the GPU already wins at 
     Approaches).
   - Loop-restoration search: not started — it sits on the same reference-frame critical path as CDEF, so the same
     latency problem applies.
-  - TPL: lookahead (off the critical path, like ME) but ≤ 2% of CPU at P4; low priority.
+  - TPL: lookahead (off the critical path, like ME) but ≤ 2% of CPU at P4; low priority. Assessed 2026-12-07:
+    `tpl_mc_flow_dispenser_sb_generic()` is closed-loop (intra/inter prediction from TPL's own reconstructed
+    references, forward transform, quantisation, recon and rate estimation per 16x16), so an exact offload is a GPU
+    port of all of that, for ≤ 2% — not worth it before ME and mode decision. What TPL does reuse is the open-loop ME
+    results, so exact GPU ME already speeds the inputs it needs.
   - Biggest CPU lever now: mode decision. Single hottest leaf is `svt_aom_quantize_inv_quantize` (18.3% of busy CPU
     at P4, top-of-stack) — worth an exact NEON/algorithmic pass before more GPU offload.
+
+- [x] 7.4a **What limits P4 on the M4 (2026-12-07, BENCHMARKS §8.1–8.4).** Measured with `tools/pe_time.c` (P/E
+  core time, instructions, cycles) and `METALAV1_PIPE_TRACE=1` + `scripts/pipe_trace.py` (picture-level pipeline
+  events). Findings: (1) the closed loop is a nearly serial chain of reference pictures — 16 of the 32 pictures of
+  a mini-GOP, each waiting for the previous one's reconstruction *and* entropy coding; only 2.0 pictures are in mode
+  decision on average. (2) A chain picture's mode decision is ~125 ms of P-core work on four P cores; the P cores
+  are ~87% busy, and an E core is worth 0.46 P cores on this code. (3) So the encoder is bound by P-core work in
+  mode decision of reference pictures. Removing E-core work (ME to the GPU) converts at about half its CPU share;
+  thread placement (QoS classes, wavefront width, more pictures in flight) is already within noise of what the
+  hardware allows; taking entropy coding off the chain has a +5% / +2% ceiling. Consequence for the plan: every
+  percent of mode-decision CPU removed from reference pictures is about a percent of fps, and that is where exact
+  work should go next (RDOQ is 13% of busy CPU and still branch-bound; coefficient cost estimation 4–5%).
+- [x] 7.4b **RDOQ with precomputed contexts on Arm.** `svt_av1_optimize_b()` has a faster path that SVT-AV1 builds
+  for x86 only (`SVT_X86_ONLY_KERNEL_PATHS`), because the context kernel it needs had no Arm version. Added
+  `svt_av1_get_nz_map_contexts_2d_rows_neon` (ASM_NEON/encodetxb_neon.c, `METALAV1_ENABLE`-guarded) and enabled the
+  path on Arm (`METALAV1_RDOQ_NZ_CTX=0` to disable). Byte-identical encodes (40/40 pairs across P2–P10, 8/10-bit,
+  CRF 20/40), CTest `metalav1_rdoq_ctx_exact` (4.0 M contexts, 0 mismatches), +1–2% fps, −1.2 to −1.6% cycles.
+  The other five x86-only paths (MDS0 source-variance context, full-pel window variance, temporal-filter source
+  variance, fused TPL 16x16 N4 residual transform, grouped deblocking edges) need kernels that exist only for
+  AVX-512 / AVX2 and sit in small parts of the profile (all variance kernels ~2.4% of busy CPU, deblocking ~1%,
+  TPL ~2%); not ported.
+
+- [x] 7.5 **Fast presets: entropy coding off the reference chain (2026-12-08, BENCHMARKS §9).** At P8–P12 on
+  high-bitrate content a reference picture's single-threaded entropy coding takes longer than its mode decision
+  (15 ms vs 11 ms at layer 0, park_joy P12), and dependents wait for it only to inherit its final CDFs. Starting
+  every frame from the default CDFs (`METALAV1_CDF_INHERIT=0`, i.e. `frame_end_cdf_update_mode = 0`) costs −0.4% to
+  +1.0% BD-rate and removes that wait; the pipeline is then CPU-bound and the Metal ME lane, neutral before, pays.
+  Measured at equal quality against SVT's own P5–P13 curve, four clips (two held out), all streams `dav1d` PASS:
+  **1.18x–1.28x at P8, 1.15x–1.25x at P10–P12 on high-bitrate clips (park_joy, crowd_run); 0.97x–1.07x on
+  low-bitrate clips (pedestrian, rush_hour)**. Default from P8 up (inheritance off + Metal ME, brain off); opt-in at
+  P6–P7, where it ranges from +20% to −5% with the content. Not bit-exact with upstream by construction.
+  **Gate at P6–P7 (2026-12-08, BENCHMARKS §10):** per picture, inheritance off iff its mean 64x64 ME distortion ≥
+  11000 + 750 × (CRF − 24) (deterministic: the picture's own lookahead statistics; CRF mode, 8-bit). Default on
+  with the GPU. Measured: +3% to +14% fps on high-bitrate clips (park_joy, ducks_take_off, crowd_run), 0.985–1.007
+  on low-bitrate clips, BD-rate −0.5% to +0.6% over the 12 clips the threshold was fitted on. Four held-out clips
+  (§10.3): fires on one (+3–4% fps, +0.4% BD), keeps upstream behaviour on three (0.98–1.00, |BD| ≤ 0.3%), and
+  avoids a +3.6% BD loss that forcing inheritance off causes on snow_mnt. Open: (1) the always-off default at P8
+  loses 2.8% BD-rate on snow_mnt (§10.4) and ME distortion cannot separate it from clips that gain — needs a
+  better deterministic predictor of bits per frame (e.g. TPL statistics); (2) other resolutions and 10-bit;
+  (3) skip the Metal runtime start-up when a preset uses no GPU stage (0–2% on short encodes).
+- [ ] 7.6 **Status against the 20x goal (2026-12-08).** Fastest measured: 284–490 fps 1080p at P12 quality, 5–8x
+  SVT P4's fps. A GPU-resident encode pass is bounded by entropy coding + loop filters on the CPU (~700–900 fps on
+  park_joy if the GPU were free) and by GPU time of the same order as the CPU path it replaces (BENCHMARKS §9.3);
+  it can add to CPU throughput, not multiply it. 20x at equal quality is not reachable on a base M4.
+
+## Handoff — state on 2026-12-08 and what to do next
+
+Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §8–§11.
+
+### Where things stand
+
+- Branch `gpu-exact-me-l1-and-offloads`. Latest work (2026-12-08, BENCHMARKS §11): bit-exact ARM64 entropy coding
+  (branchless range coder + NEON `update_cdf` + compacted non-zero AC sign pass), ARM64 NEON `cost_coeffs_mid_raster_2d_neon`,
+  branchless RDOQ `update_coeff_simple`, lock-free thread-local caches for both `fetch_sb_me` and `ExactHme::lookup`,
+  exact HME stage-2 defaulted off (measured −4.5% on M4 due to ~95% `gpu not ready`), lazy Metal init, fused single-pass
+  `svt_open_loop_me.metal`, mini-GOP TPL EOB CDF inheritance gate (P6–P7 `>=2200`, P8–P9 `>=750`, resolution/bit-depth/RC
+  invariant), opt-in `METALAV1_ME_QUALITY=1`, and verified head-to-head against pristine stock SVT-AV1 `v4.3.1`.
+- Shipped behaviour with the GPU on (no environment variables):
+
+  | Presets | ME | Entropy-context inheritance | Bitstream vs stock SVT-AV1 v4.3.1 |
+  |---|---|---|---|
+  | P≤5 | exact GPU HME L0 (L1 opt-in) | on | **identical** (verified vs stock v4.3.1) |
+  | P6–P7 | CPU (zero Metal startup) | mini-GOP TPL EOB gate (`>= 2200`) | identical where gate stays out |
+  | P8–P9 | Metal ME lane, brain off | mini-GOP TPL EOB gate (`>= 750`) | differs (cuts `snow_mnt` P8 BD loss −74%) |
+  | P10–P13 | Metal ME lane, brain off | off | differs |
+
+  `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and byte-identical output to stock SVT-AV1 v4.3.1 at every preset.
+- Measured gains vs pristine stock SVT-AV1 `v4.3.1` (ThinLTO + `-mcpu=native`, BENCHMARKS §11):
+  P4 **1.01–1.065x** (bit-identical, −8 to −10.4% CPU cycles); P6 **1.04–1.135x** on high-bitrate clips, 0.98–1.00x elsewhere;
+  P8 **1.09–1.195x** on high-bitrate clips (`snow_mnt` P8 BD loss reduced from +2.76% → +0.71%, `pedestrian` +0.61% → 0.00%);
+  P10–P12 **1.12–1.257x** on high-bitrate clips (up to **−4.15% smaller / −5.17% BD with `ME_QUALITY=1`**), **1.01–1.074x** on low-bitrate clips.
+- Fastest measured: up to **484 fps** (CRF 30) / **618 fps** (CRF 42) at 1080p P12. **20x–50x at equal quality is physically
+  unreachable on a base M4** (7.6, BENCHMARKS §9.3); even pure AV1 CABAC entropy coding has an ~8–10 cycle/symbol serial `rng`
+  dependency floor (~700–900 fps ceiling across all cores on `park_joy` if every other stage were 0.00 ms).
+
+### Known weak spots
+
+1. `snow_mnt` P8 at CRF 30 runs at `0.93x` on the short 220-frame clip when the TPL EOB gate keeps CDF inheritance on while
+   Metal ME still initializes/runs; gating Metal ME submission on the prior mini-GOP's TPL EOB (or amortizing over longer clips)
+   would recover that 7%.
+2. 10-bit and 4K end-to-end validation of the new TPL EOB gate thresholds (`2200` / `750`) is still pending (the metric itself
+   is normalized per coefficient slot, unlike the old CRF-only `norm_me_dist` rule).
+3. PGO (`scripts/build_pgo.sh`) has not yet been re-trained on top of the Phase 11 kernels and defaults.
+
+### Next steps, in order
+
+1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier.
+2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch).
+3. **Skip approximate Metal ME on low-EOB mini-GOPs at P8–P9** (use previous mini-GOP's TPL EOB to avoid GPU ME startup on static low-bitrate clips like `snow_mnt` CRF 30–42).
+4. **Validate TPL EOB gate on 10-bit, VBR, and 4K clips.**
+5. **Parked: GPU-resident encode pass (6.6).** Do not start it expecting a multiple; see the research below.
+
+### External research (2026-12-08)
+
+| Source | What it is | What it tells us |
+|---|---|---|
+| github.com/7drien/av1forGPU | Full AV1 *video* encoder in CUDA (hierarchical GOP, ME and mode decision on the GPU, CPU writes the bitstream), RTX 3060 Ti | By its own table: files about SVT P8 size, **7–47% slower than SVT P8**. The closest thing to our 6.6 plan, on a much stronger GPU, does not beat the CPU encoder. |
+| github.com/maddog107/av1gpu | AV1 *still image* (AVIF) encoder entirely on an NVIDIA GPU, entropy coding included | ~12x libaom on 16 threads at equal size. Works because independent images in flight hide the wavefront's serial dependencies; video has the reference chain instead. |
+| github.com/trprkkk/x265-GPU-accelerated | GPU ME candidates for x265, CPU keeps all decisions | ~1.3x only with exhaustive search, ~30% slower at preset medium. Same pattern as our ME offload. |
+| IISWC 2023, "Do Video Encoding Workloads Stress the Microarchitecture?" (lca.ece.utexas.edu/pubs/IISWC_2023_DoVideo.pdf) | Microarchitectural profile of SVT-AV1 | AV1 is slow because of instruction count, not microarchitectural inefficiency; branch misprediction is the largest single component. Matches RDOQ (7.4a). |
+| doi.org/10.1117/1.jei.31.3.033040 | Frame-parallel multithreading in libaom | 31% less encode time for 1.17% BD-rate by breaking cross-frame dependencies, including CDF updates. Same lever as 7.5. |
+| libaom `cdf-update-mode`, `disable_cdf_update_non_reference_frame` | Partial CDF update modes | Basis of next step 1. |
+| SVT-AV1 merge requests !2641, !2679, !2683, !2787, !2659; CHANGELOG 3.1–4.x | Arm kernels that were C-only; single-thread dispatch | Basis of next steps 2 and 3. |
+| tnzr.org/sme, github.com/tzakharko/m4-sme-exploration | M4 SME measurements | One SME unit per core cluster, confirmed independently. |
+| Apple platform state, late 2026 | VideoToolbox encoder list | No Apple chip encodes AV1 in hardware (decode only from M3 / A17 Pro). |
+
+### How to work on this machine
+
+- Build: AGENTS.md §4 into `build/metalav1` (Release, ThinLTO). `build/` is not committed and was lost once; clips
+  must be re-downloaded from media.xiph.org/video/derf/y4m/ into `build/test_clips/`:
+  `real_park_joy_1080p.y4m` = first 250 frames of `park_joy_1080p50` (`head -c $((36 + 250*3110406))`),
+  `real_pedestrian_1080p.y4m` = `pedestrian_area_1080p25`, `loop3_*` = that clip three times, first 300 frames of
+  `ducks_take_off`, `in_to_tree`, `old_town_cross`, `riverbed`, `station2`, `sunflower`, `tractor`, `blue_sky`,
+  full `crowd_run_1080p50` and `rush_hour_1080p25`; held-out: first 220 frames of `aspen`, `red_kayak`, `snow_mnt`,
+  `touchdown_pass` (`*_1080p.y4m`, 4:2:2 sources: convert with `ffmpeg -pix_fmt yuv420p -strict -1`).
+  Reference md5s (P4, CRF 30, `METALAV1_GPU=0`): park_joy 250 f `c91a8dfe`, pedestrian 375 f `4c7dee86`.
+- Tests: `ctest --test-dir build/metalav1` (8 tests, ~55 s).
+- Speed: `scripts/ab_matrix.py` (interleaved, best of N — use this, not single runs: the desktop adds ±10%).
+  CPU work: `tools/pe_time.c` (cycles). BD-rate: `scripts/frontier.py`, `scripts/run_frontier_p9.sh`,
+  `scripts/run_frontier_p10.sh`; trust their BD columns, not their fps columns, unless the machine is idle.
+  Pipeline latency: `METALAV1_PIPE_TRACE=1` + `scripts/pipe_trace.py` (`MAV1G` lines carry the gate's inputs).
+- **Power:** the benchmarks hold ten cores and the GPU at full load. On a 30 W charger the battery drains; use
+  ≥ 60 W or expect to stop.
+- Switches: `METALAV1_GPU`, `METALAV1_ME_EXACT`, `METALAV1_CDF_INHERIT`, `METALAV1_CDF_INHERIT_OFF_PRESET`,
+  `METALAV1_CDF_GATE`, `METALAV1_CDF_GATE_SCALE`, `METALAV1_HME_MAX_PRESET`, `METALAV1_HME_L1`,
+  `METALAV1_RDOQ_NZ_CTX`, `METALAV1_BRAIN`, `METALAV1_STATS`, `METALAV1_PIPE_TRACE`.
+- After editing inside `third_party/SVT-AV1/`: `scripts/sync_svt_patch.sh` (the submodule itself is not committed).
+- `AGENTS.md` and `docs/RESEARCH.md` are in `.gitignore`: they exist only on this machine.
 
 ## Phase 6 — "Fastest AV1 on Apple Silicon": Frontier Measurement + GPU-Resident Fast Lane [PAUSED 2026-12-05]
 
@@ -158,6 +326,10 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
 0. **Single-process SVT-AV1 fast-preset ceiling (~190–200 fps 1080p on M4):** at P10/P12 only 4.4–7.3 of 10 cores are busy (content dependent); GOP-aligned multi-instance chunking recovers up to 1.82x on long low-motion clips.
 1. **Metal Command Buffer Latency (~40–150 µs):** Rules out per-block or per-SB synchronous GPU calls; requires frame-level or multi-frame batching.
 2. **Strong ARM NEON + DotProd Baseline:** Apple M4's 4 P-cores + 6 E-cores with `udot` achieve very high single-frame SAD throughput; GPU advantage scales strongly with search area size (`R >= 8`), multi-reference batching, 4K resolution, and 10-bit pixel depth (where NEON lacks `udot`).
+3a. **P-core-bound reference chain at P4 (2026-12-07, BENCHMARKS §8):** half of all pictures form a serial chain
+   (start → mode decision → loop filters → entropy coding → next picture), mode decision of one picture keeps ~4
+   threads busy, and four P cores do two thirds of all instructions. Idle E cores and idle picture slots do not
+   translate into fps.
 3. **Mode Decision Dominance (62–69%; 75.6% of busy CPU at P4 once exact HME is on, 2026-12-06):** Pure open-loop ME offload alone cannot hit 2–3x end-to-end speedup; Phase 3–4 multi-stage offload + MD guidance is essential.
 4. **Toolchain Pitfall on macOS:** If Nix/Homebrew GCC appears ahead of `/usr/bin/clang` on `PATH`, CMake picks GCC, which cannot compile Objective-C++ Metal frameworks (`-fobjc-arc`, `<Metal/Metal.h>`). Always configure MetalAV1 with `/usr/bin/clang` and `/usr/bin/clang++`.
 
@@ -176,6 +348,26 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
   never had results in time. Kept opt-in (`METALAV1_CDEF_EXACT=1`) as a verified building block. Lesson: offload
   lookahead-side work (ME, TF, TPL) or work that overlaps the encode, not the post-MD filter chain
   (deblock → CDEF → restoration), unless the reference chain is restructured.
+- **Critical-path-aware thread QoS (2026-12-07, BENCHMARKS §8.3):** raising a worker to user-interactive while it
+  works on a reference picture (mode decision, loop filters, entropy coding) and lowering it to utility / default
+  otherwise: ≤ 2%, inside the noise. Background QoS for non-reference work: 8–20% slower (throttled, P cores idle).
+  macOS 27 runs every QoS class on free P cores; the class only shifts the shares under contention by ~10 points.
+- **Capping the wavefront of reference pictures at the number of P cores (2026-12-07):** 4 / 5 / 6 rows in work,
+  with the QoS scheme above. The P-core share of their mode decision rose from 0.72 to 0.85–0.88, the wall time did
+  not change (35–40 ms at layers 3/4): the picture needs ~125 ms of P-core work either way.
+- **More pictures in flight at P4 (`--lp 5`, `--lp 6`):** identical bitstream, 0–3% slower.
+- **Exact GPU HME as a default at P6–P7 (2026-12-08):** with the inheritance gate, −4 to −6% on low-bitrate clips
+  and ±1–3% elsewhere (BENCHMARKS §10.2). Stays on at P≤5 only; `METALAV1_HME_MAX_PRESET` moves it for testing.
+- **Entropy-context inheritance off at P4–P5 (2026-12-07/08):** P4 4% slower (BENCHMARKS §8.4), P5 +7% on park_joy
+  and −3% on pedestrian. The P cores are the limit there; overlapping more pictures slows each one down.
+- **Taking entropy coding off the reference chain *exactly* (not implemented, 2026-12-07; superseded at P8+ by
+  7.5, which does it by giving up inheritance):** dependents wait for a
+  reference's entropy coding only for its frame-end CDFs, which depend on mode decision output alone (CDEF strengths
+  are literals, only the three loop-restoration CDFs depend on the filters), so a context-only pass could publish
+  them early. Oracle (start dependents at reconstruction, stale contexts): +5.5% on park_joy, +2% on pedestrian at
+  P4 before the cost of the extra pass (BENCHMARKS §8.4). Too little for a second entropy pass in the core loop.
+- **Branch-free rewrite of RDOQ's level-0/1 step for Apple Clang (2026-12-07):** cycles within noise of the
+  unmodified code; not kept.
 - **Large threadgroup tiles for the HME SAD kernel:** 12–20 KB staged tiles ran 2–3x slower than 6–8 KB (one
   threadgroup per GPU core); kept 6 KB tiles with column strips for wide windows.
 
@@ -197,4 +389,8 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
 - **PGO retrained on P2–P12 (Stage 1):** −2% to +1% vs the P2–P6 profile, byte-identical output; no gain. `scripts/build_pgo.sh` now trains P2–P12 anyway and always rebuilds the PGO-use stage clean (stale objects with a different profile made ThinLTO fail with conflicting `ProfileSummary`).
 - **`--lp 5/6` and per-stage QoS at fast presets (Stage 1):** all within ±5–10% noise, no consistent direction across clips; SVT's default lp 4 kept.
 - **SB64 ME without a staged reference tile (to raise occupancy):** ~2x slower (P10 GPU ME 1.67 → 3.04 ms/frame; P4 7.7 → 14.3 ms) — vectorized threadgroup reads beat the extra occupancy. Reverted.
+- **2-row vertical register blocking in `svt_sad_loop.metal` (2026-12-08):** verified bit-exact (82,158/82,158 searches), but extra `float4`/`half4` accumulators reduced Apple M4 GPU occupancy and regressed exact HME GPU time from `5.44 → 7.60 ms/frame`. Reverted.
+- **Exact GPU HME stage-2 (L1) on by default on base M4 (2026-12-08):** ~95% of L1 jobs arrived after ME reached the block (`975,882 / 1,023,984 gpu not ready`) while burning +6 ms GPU and +1.5 ms CPU/frame (−4.5% at P4). Defaulted off for encoder runs (`METALAV1_HME_L1=1` opt-in).
+- **Partial CDF inheritance by temporal layer at P8 (2026-12-08):** inheriting on Layer 0 (`+2.56%` BD), Layers 0–1 (`+2.32%`), or all layers except top ref/leaf (`+2.04%`) did not fix `snow_mnt`'s `+2.76%` BD-rate loss because every frame in a static grainy sequence benefits from adapted CDFs. Replaced by the mini-GOP TPL EOB gate (`+2.76% → +0.71%`).
+- **4-round batched `tg_half64` in `svt_open_loop_me.metal` (2026-12-08):** extra TG SRAM + register arrays slightly reduced GPU occupancy (`0.996` vs `0.981 ms/frame`). Kept simpler 2-slot double-buffered `tg_half64` + fused single-pass `zz_sad/hme_sad/max_s8`.
 
