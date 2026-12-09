@@ -942,3 +942,87 @@ Shipped defaults (inheritance off + Metal ME) against SVT at the same preset; si
 snow_mnt (static, grainy, 59–746 kbit per frame between CRF 42 and 24) P8 loses 2.8% BD-rate for no speed. Gating P8
 with the P6–P7 rule removes that loss (−0.05%) but its ME-distortion predictor cannot tell snow_mnt (10.9k) from
 touchdown_pass (11.4k) or pedestrian (9.6k), which gain; a better predictor of bits per frame is the open item.
+
+---
+
+## Phase 11 — ARM64 Bit-Exact Kernels, Lock-Free GPU Runtime, TPL EOB Gate & Stock v4.3.1 Head-to-Head (2026-12-08)
+
+Apple M4 (4P+6E, 10-core GPU, 16 GB), macOS 27.2.1 (Darwin 27.2.0), Apple Clang 21.0.0 (`clang-2100.3.25.1`),
+Release + ThinLTO + `-mcpu=native` on **both** pristine stock upstream SVT-AV1 `v4.3.1` (`-DMETALAV1_ENABLE=OFF`)
+and MetalAV1 (`-DMETALAV1_ENABLE=ON`), buffered input (`--allow-mmap-file 0`). All 8/8 CTest suites pass
+(incl. `metalav1_hme_exact` 82,158/82,158 window searches and `metalav1_decoder_match` `libdav1d` byte-exact);
+every frontier bitstream verified `dav1d PASS`.
+
+Changes measured here:
+1. **Bit-exact ARM64 entropy coding & mode decision:** branchless range coder (`svt_od_ec_encode_cdf_q15`,
+   `svt_od_ec_encode_bool_q15`, `svt_od_ec_encode_bool_eq_q15`), 4-lane NEON branchless `update_cdf` for `nsymbs=4`,
+   compacted non-zero AC forward sign pass in `av1_write_coeffs_txb_1d`, ARM64 NEON `vqtbl4q_u8` port of
+   AVX-512 `cost_coeffs_mid_raster_2d` (`eob >= 18`), and truly branchless `update_coeff_simple` in RDOQ (`full_loop.c`).
+2. **Lock-free GPU runtime & lazy Metal init:** 4-slot thread-local frame caches with `retired` atomic flag in
+   `SvtMetalMePipeline::fetch_sb_me` (eliminated ~50% of P12 `__psynch_mutexwait`) and `ExactHme::lookup` (with
+   per-SB sequential cursor + stats-guarded atomics; eliminated `metalav1_hme_lookup` from top-15 P4 profile).
+   Defaulted exact HME stage-2 (L1) off for encoder runs (`METALAV1_HME_L1=1` opt-in; on M4 stage-2 had ~95%
+   `gpu not ready` and regressed P4 by −4.5%). Split env init from Metal device/PSO creation so presets with no GPU
+   stage pay zero Metal startup overhead.
+3. **Shader optimization (`svt_open_loop_me.metal`):** fused single-pass `zz_sad` + `hme_sad` + per-8×8 `max_s8`
+   (eliminating a redundant 64×64 global read pass and 2 barriers) + double-buffered `tg_half64` (2× fewer search
+   barriers): `metalav1_bench_svt_me` improved `1.003 → 0.981 ms/frame` (1,019 fps GPU-ME capacity).
+4. **Mini-GOP TPL EOB CDF inheritance gate (`src_ops_process.c` / `enc_mode_config.c`):** accumulates TPL quantized
+   `eob / coeff_slots × 10000` per mini-GOP (deterministic, resolution/bit-depth/RC-mode invariant). Fitted on the
+   12 original clips: `2200` at P6–P7, `750` at P8–P9; P10–P13 stay always-off (where `snow_mnt` has ~0% BD delta).
+   Opt-in wider GPU ME quality mode `METALAV1_ME_QUALITY=1` (`me>=8x4`, `l1>=6x3`).
+5. **Guarded `full_loop.c` RDOQ check** (`#ifdef METALAV1_ENABLE`), confirming byte-identical output between
+   pristine stock SVT-AV1 `v4.3.1` and MetalAV1 P4 / CPU-only encodes.
+
+### 11.1 Head-to-Head vs Pristine Stock Upstream SVT-AV1 `v4.3.1` (3 Interleaved Rounds, Best Wall Time, CRF 30)
+
+| Clip | Split | Preset | Stock v4.3.1 (fps) | MetalAV1 (fps) | Speedup | Size / Bitstream |
+|---|---|---|---:|---:|---:|---|
+| `real_park_joy_1080p` | fitted | P4 | 42.1 | **44.9** | **1.065x** | IDENTICAL (`c91a8dfe`) |
+| `real_park_joy_1080p` | fitted | P6 | 72.9 | **82.7** | **1.135x** | −1.71% |
+| `real_park_joy_1080p` | fitted | P8 | 104.5 | **124.8** | **1.195x** | −1.81% |
+| `real_park_joy_1080p` | fitted | P10 | 199.5 | **247.1** | **1.238x** | −1.07% |
+| `real_park_joy_1080p` | fitted | P12 | 212.0 | **263.5** | **1.243x** | −0.39% |
+| `crowd_run_1080p50` | fitted | P4 | 46.7 | **49.2** | **1.054x** | IDENTICAL (`717f5b26`) |
+| `crowd_run_1080p50` | fitted | P6 | 74.9 | **77.7** | **1.038x** | −0.73% |
+| `crowd_run_1080p50` | fitted | P8 | 107.6 | **125.3** | **1.164x** | −2.22% |
+| `crowd_run_1080p50` | fitted | P10 | 215.8 | **264.7** | **1.227x** | −4.15% |
+| `crowd_run_1080p50` | fitted | P12 | 226.7 | **285.0** | **1.257x** | −2.74% |
+| `real_pedestrian_1080p` | fitted | P4 | 63.2 | **65.7** | **1.040x** | IDENTICAL (`0e81e7d2`) |
+| `real_pedestrian_1080p` | fitted | P6 | 102.0 | 99.8 | 0.978x | IDENTICAL (`db99a45f`) |
+| `real_pedestrian_1080p` | fitted | P8 | 205.4 | **207.6** | **1.011x** | −0.05% |
+| `real_pedestrian_1080p` | fitted | P10 | 390.0 | **408.7** | **1.048x** | −0.21% |
+| `real_pedestrian_1080p` | fitted | P12 | 409.5 | **439.8** | **1.074x** | +0.00% |
+| `snow_mnt_1080p` | **held out** | P4 | 91.6 | **92.5** | **1.010x** | IDENTICAL (`725a400b`) |
+| `snow_mnt_1080p` | **held out** | P6 | 133.2 | 133.1 | 0.999x | IDENTICAL (`d0ec83c8`) |
+| `snow_mnt_1080p` | **held out** | P8 | 214.4 | 199.6 | 0.931x | +0.37% |
+| `snow_mnt_1080p` | **held out** | P10 | 435.8 | **438.9** | **1.007x** | −0.56% |
+| `snow_mnt_1080p` | **held out** | P12 | 471.9 | **483.8** | **1.025x** | −0.08% |
+| `red_kayak_1080p` | **held out** | P4 | 46.4 | **47.7** | **1.028x** | IDENTICAL (`24e07bbf`) |
+| `red_kayak_1080p` | **held out** | P6 | 91.8 | **95.6** | **1.041x** | −0.32% |
+| `red_kayak_1080p` | **held out** | P8 | 148.6 | **162.6** | **1.094x** | −0.38% |
+| `red_kayak_1080p` | **held out** | P10 | 257.8 | **295.0** | **1.144x** | −0.21% |
+| `red_kayak_1080p` | **held out** | P12 | 278.0 | **310.6** | **1.117x** | +0.29% |
+
+### 11.2 CPU Work (`tools/pe_time`, CRF 30, Stock v4.3.1 vs MetalAV1 CPU-Only vs MetalAV1 Default)
+
+| Clip | Preset | Stock v4.3.1 (instr / cycles) | MetalAV1 CPU-Only (bit-exact) | MetalAV1 Default (GPU) | Cycles Saved |
+|---|---|---:|---:|---:|---:|
+| `real_park_joy_1080p` | P4 | 589.4G / 157.2G | 578.6G / 155.3G (−1.2%) | **498.7G / 140.8G** | **−10.4%** (identical md5) |
+| `real_park_joy_1080p` | P8 | 208.6G / 60.9G | 202.7G / 59.2G (−2.8%) | **176.0G / 54.5G** | **−10.5%** |
+| `real_park_joy_1080p` | P12 | 97.7G / 28.8G | 97.1G / 28.2G (−2.1%) | **79.8G / 25.1G** | **−12.8%** |
+| `real_pedestrian_1080p` | P4 | 617.4G / 162.7G | 614.4G / 163.2G (+0.3%) | **537.5G / 149.7G** | **−8.0%** (identical md5) |
+| `real_pedestrian_1080p` | P8 | 160.3G / 47.6G | 157.0G / 47.3G (−0.6%) | **128.2G / 40.9G** | **−14.1%** |
+| `real_pedestrian_1080p` | P12 | 76.6G / 24.3G | 75.8G / 24.0G (−1.2%) | **59.1G / 21.5G** | **−11.5%** |
+
+### 11.3 4-CRF BD-Rate Impact of TPL EOB Gate & Opt-In `METALAV1_ME_QUALITY=1` (`frontier.py`, all `dav1d PASS`)
+
+| Clip | Preset | Old Always-Off BD PSNR-Y | TPL EOB Gate (`750`) BD PSNR-Y | + `ME_QUALITY=1` BD PSNR-Y / SSIM-dB / XPSNR-Y |
+|---|---|---:|---:|---:|
+| `snow_mnt_1080p` (held out) | P8 | +2.76% | **+0.71%** (−74% loss) | **+0.57% / +0.39% / +1.32%** |
+| `red_kayak_1080p` (held out) | P8 | +0.11% | **−0.13%** | **−1.06% / −0.51% / −0.61%** |
+| `touchdown_pass_1080p` (held out) | P8 | −3.01% | −1.57% | **−2.47% / −2.24% / −1.59%** |
+| `real_park_joy_1080p` | P8 | −0.07% | **−0.07%** | **−0.47% / −0.46% / −0.03%** |
+| `real_pedestrian_1080p` | P8 | +0.61% | **−0.00%** | **−0.73% / −0.50% / −0.41%** |
+| `crowd_run_1080p50` | P10 | −1.60% | **−1.60%** | **−5.17% / −7.14% / −6.81%** (`1.230x` equal-quality) |
+

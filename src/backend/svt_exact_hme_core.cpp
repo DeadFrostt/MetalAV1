@@ -52,13 +52,22 @@ using Clock = std::chrono::steady_clock;
 thread_local bool tl_in_planner = false;
 
 struct Frame;
-// Per-thread cache of the last frame looked up, valid while ExactHme::gen_ is unchanged (every
-// frames_ insert/erase bumps it), so ME threads do not serialise on the global map mutex.
+struct Batch;
+// Per-thread cache of recently looked-up frames, validated via each Frame's retired flag instead of
+// a global generation counter so other frames' submit/release calls never evict a busy thread's
+// working set. Also holds a per-SB job cursor so sequential lookups within an SB hit in O(1).
 struct TlFrameCache {
-    const void*            owner = nullptr;
-    uint64_t               pic   = ~0ull;
-    uint64_t               gen   = ~0ull;
-    std::shared_ptr<Frame> f;
+    static constexpr size_t kCap = 4;
+    struct Entry {
+        const void*            owner = nullptr;
+        uint64_t               pic   = ~0ull;
+        std::shared_ptr<Frame> f;
+    };
+    Entry        entries[kCap];
+    size_t       next       = 0;
+    const Batch* cur_batch  = nullptr;
+    uint32_t     cur_sb     = ~0u;
+    uint32_t     cur_pos    = 0;
 };
 thread_local TlFrameCache tl_frame;
 
@@ -87,6 +96,7 @@ struct Frame {
     // publishes it; the Batch objects are owned by `batches` and never move.
     Batch*                slot[2] = {nullptr, nullptr};
     std::atomic<uint32_t> nslots{0};
+    std::atomic<bool>     retired{false};
 
     // Stage-2 planner. plan_mtx is held while the planner runs and its batch is launched (the launch
     // copies SVT planes, which must still be alive), and by release() to wait for that.
@@ -131,18 +141,24 @@ public:
     }
 
     bool enabled() {
-        std::call_once(init_once_, [this] { init(); });
-        return enabled_ && active_.load(std::memory_order_acquire);
+        std::call_once(env_init_once_, [this] { init_env(); });
+        if (!env_enabled_ || !active_.load(std::memory_order_acquire)) return false;
+        std::call_once(exec_init_once_, [this] { init_executor(); });
+        return enabled_;
     }
 
     // Preset default: on at enc_mode <= kMaxDefaultPreset, where it measured faster (P2 +5%,
     // P4 +4-11%); at faster presets the per-picture job enumeration on the picture-decision thread
     // costs more than the offload saves (P10 -9%). METALAV1_ME_EXACT=1/0 overrides.
     void configure(int enc_mode) {
-        std::call_once(init_once_, [this] { init(); });
+        std::call_once(env_init_once_, [this] { init_env(); });
         const char* m       = std::getenv("METALAV1_HME_MAX_PRESET");  // tuning: highest preset with exact HME on
         const int   max_def = m ? std::atoi(m) : kMaxDefaultPreset;
         if (!env_set_) active_.store(enc_mode <= max_def, std::memory_order_release);
+        // Measured on Apple M4: stage-2 HME L1 arrives after ME reaches most blocks (~95% gpu not
+        // ready) and burns +6 ms GPU + 1.5 ms CPU/frame (-4.5% at P4). Keep stage 2 opt-in via
+        // METALAV1_HME_L1=1 for encoder runs while leaving unit tests (no configure() call) active.
+        if (!l1_env_set_) stage2_ = false;
     }
 
     int submit(uint64_t pic, uint32_t num_sbs, const MetalAv1PlaneDesc* planes, uint32_t num_planes,
@@ -232,10 +248,10 @@ public:
     }
 
     int lookup(uint64_t pic, const MetalAv1SadLoopJob* key, uint64_t* best_sad, int16_t* x, int16_t* y) {
-        const std::shared_ptr<Frame> f = find_frame(pic);
+        Frame*     f       = find_frame(pic);
         const bool planner = tl_in_planner;
-        auto miss = [&] {
-            (planner ? plan_misses_ : misses_).fetch_add(1, std::memory_order_relaxed);
+        auto       miss    = [&] {
+            if (stats_on_) (planner ? plan_misses_ : misses_).fetch_add(1, std::memory_order_relaxed);
             return 0;
         };
         if (!f) return miss();
@@ -248,32 +264,55 @@ public:
         for (uint32_t bi = 0; bi < nb; ++bi) {
             Batch& b = *f->slot[bi];
             if (key->sb_index >= b.sb_jobs.size()) continue;
-            for (uint32_t idx : b.sb_jobs[key->sb_index]) {
-                if (!same_key(b.jobs[idx], *key)) continue;
-                if (!b.done.load(std::memory_order_acquire)) {
-                    // GPU and CPU compute identical results, so instead of stalling an ME thread the
-                    // CPU kernel runs whenever the GPU is behind (output is the same either way).
-                    if (!wait_for_gpu_) {
-                        not_ready_[bi].fetch_add(1, std::memory_order_relaxed);
-                        return 0;
-                    }
-                    const auto t0 = Clock::now();
-                    b.dev->wait();
-                    while (!b.done.load(std::memory_order_acquire)) std::this_thread::yield();
-                    wait_us_.fetch_add(
-                        (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(),
-                        std::memory_order_relaxed);
-                    waits_.fetch_add(1, std::memory_order_relaxed);
-                }
-                if (b.failed.load()) return miss();
-                const SadLoopResultGPU r = b.dev->results()[idx];
-                if (r.best_sad == 0xFFFFFFFFu) return miss();
-                *best_sad = r.best_sad;
-                *x        = r.x;
-                *y        = r.y;
-                (planner ? plan_hits_ : hits_[bi]).fetch_add(1, std::memory_order_relaxed);
-                return 1;
+            const auto& list = b.sb_jobs[key->sb_index];
+            const size_t n   = list.size();
+            if (n == 0) continue;
+
+            // SVT queries an SB's window searches in enumeration order, so start from the per-thread
+            // cursor for (batch, sb_index) and hit on the first comparison >99% of the time.
+            size_t start = 0;
+            if (tl_frame.cur_batch == &b && tl_frame.cur_sb == key->sb_index && tl_frame.cur_pos < n) {
+                start = tl_frame.cur_pos;
             }
+            uint32_t matched_idx = ~0u;
+            size_t   matched_pos = 0;
+            for (size_t k = 0; k < n; ++k) {
+                const size_t   pos = (start + k < n) ? (start + k) : (start + k - n);
+                const uint32_t idx = list[pos];
+                if (same_key(b.jobs[idx], *key)) {
+                    matched_idx = idx;
+                    matched_pos = pos;
+                    break;
+                }
+            }
+            if (matched_idx == ~0u) continue;
+            tl_frame.cur_batch = &b;
+            tl_frame.cur_sb    = key->sb_index;
+            tl_frame.cur_pos   = (matched_pos + 1 < n) ? (uint32_t)(matched_pos + 1) : 0u;
+
+            if (!b.done.load(std::memory_order_acquire)) {
+                // GPU and CPU compute identical results, so instead of stalling an ME thread the
+                // CPU kernel runs whenever the GPU is behind (output is the same either way).
+                if (!wait_for_gpu_) {
+                    if (stats_on_) not_ready_[bi].fetch_add(1, std::memory_order_relaxed);
+                    return 0;
+                }
+                const auto t0 = Clock::now();
+                b.dev->wait();
+                while (!b.done.load(std::memory_order_acquire)) std::this_thread::yield();
+                wait_us_.fetch_add(
+                    (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(),
+                    std::memory_order_relaxed);
+                waits_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (b.failed.load(std::memory_order_relaxed)) return miss();
+            const SadLoopResultGPU r = b.dev->results()[matched_idx];
+            if (r.best_sad == 0xFFFFFFFFu) return miss();
+            *best_sad = r.best_sad;
+            *x        = r.x;
+            *y        = r.y;
+            if (stats_on_) (planner ? plan_hits_ : hits_[bi]).fetch_add(1, std::memory_order_relaxed);
+            return 1;
         }
         return miss();
     }
@@ -286,7 +325,7 @@ public:
             if (it == frames_.end()) return;
             f = it->second;
             frames_.erase(it);
-            bump_gen_locked();
+            f->retired.store(true, std::memory_order_release);
         }
         retire(*f);
     }
@@ -294,7 +333,7 @@ public:
     int in_planner() const { return tl_in_planner ? 1 : 0; }
 
     bool deferred() {
-        std::call_once(init_once_, [this] { init(); });
+        std::call_once(env_init_once_, [this] { init_env(); });
         return defer_;
     }
 
@@ -308,7 +347,10 @@ public:
         std::vector<std::shared_ptr<Frame>> all;
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            for (auto& kv : frames_) all.push_back(kv.second);
+            for (auto& kv : frames_) {
+                kv.second->retired.store(true, std::memory_order_release);
+                all.push_back(kv.second);
+            }
             frames_.clear();
         }
         for (auto& f : all) retire(*f);
@@ -318,6 +360,11 @@ public:
             plan_q_.clear();
             plan_stop_ = false;  // a later encoder in this process starts a new planner thread
         }
+        for (auto& e : tl_frame.entries) {
+            e.f.reset();
+            e.owner = nullptr;
+        }
+        tl_frame.cur_batch = nullptr;
     }
 
     void count_verify(int mismatch) {
@@ -359,21 +406,28 @@ public:
     }
 
 private:
-    void init() {
+    void init_env() {
         const char* g = std::getenv("METALAV1_GPU");
         if (g && std::atoi(g) == 0) return;
         const char* e = std::getenv("METALAV1_ME_EXACT");
         if (e && std::atoi(e) == 0) return;
-        env_set_      = e != nullptr;
-        const char* w = std::getenv("METALAV1_HME_WAIT");  // 1 = always wait for the GPU (testing)
-        wait_for_gpu_ = w && std::atoi(w) != 0;
-        const char* l1 = std::getenv("METALAV1_HME_L1");  // 0 = stage 1 only (pre-HME + level 0)
+        env_set_       = e != nullptr;
+        const char* w  = std::getenv("METALAV1_HME_WAIT");  // 1 = always wait for the GPU (testing)
+        wait_for_gpu_  = w && std::atoi(w) != 0;
+        const char* l1 = std::getenv("METALAV1_HME_L1");  // 1 = enable stage 2 (HME level 1)
+        l1_env_set_    = l1 != nullptr;
         stage2_        = !(l1 && std::atoi(l1) == 0);
         const char* a  = std::getenv("METALAV1_HME_ASYNC");  // 1 = enumerate stage 1 on the worker thread
         defer_         = a && std::atoi(a) != 0;
         const char* r  = std::getenv("METALAV1_HME_REPEAT");  // benchmarking: N dispatches per batch
         repeat_        = r ? std::max(1, std::atoi(r)) : 1;
-        executor_      = make_executor();
+        const char* st = std::getenv("METALAV1_STATS");
+        stats_on_      = st && std::atoi(st) != 0;
+        env_enabled_   = true;
+    }
+
+    void init_executor() {
+        executor_ = make_executor();
         if (!executor_) return;
         enabled_ = true;
     }
@@ -597,19 +651,33 @@ private:
             if (b->dev && !b->done.load()) b->dev->wait();
     }
 
-    void bump_gen_locked() { gen_.fetch_add(1, std::memory_order_release); }
+    void bump_gen_locked() {}
 
-    std::shared_ptr<Frame> find_frame(uint64_t pic) {
-        TlFrameCache&  c = tl_frame;
-        const uint64_t g = gen_.load(std::memory_order_acquire);
-        if (c.owner == this && c.pic == pic && c.gen == g) return c.f;
-        std::lock_guard<std::mutex> lk(mtx_);
-        auto it = frames_.find(pic);
-        c.f     = it != frames_.end() ? it->second : nullptr;
-        c.owner = this;
-        c.pic   = pic;
-        c.gen   = gen_.load(std::memory_order_relaxed);
-        return c.f;
+    Frame* find_frame(uint64_t pic) {
+        TlFrameCache& c = tl_frame;
+        for (auto& e : c.entries) {
+            if (e.owner == this && e.pic == pic && e.f) {
+                if (!e.f->retired.load(std::memory_order_acquire)) {
+                    return e.f.get();
+                }
+                e.f.reset();
+                e.owner = nullptr;
+                break;
+            }
+        }
+        std::shared_ptr<Frame> f;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = frames_.find(pic);
+            if (it == frames_.end()) return nullptr;
+            f = it->second;
+        }
+        auto& dst = c.entries[c.next];
+        c.next    = (c.next + 1u) & (TlFrameCache::kCap - 1u);
+        dst.owner = this;
+        dst.pic   = pic;
+        dst.f     = std::move(f);
+        return dst.f.get();
     }
 
     void evict_oldest_locked() {
@@ -618,7 +686,7 @@ private:
             if (it->first < oldest->first) oldest = it;
         std::shared_ptr<Frame> f = oldest->second;
         frames_.erase(oldest);
-        bump_gen_locked();
+        f->retired.store(true, std::memory_order_release);
         // Never block while holding mtx_ on a running planner: the planner calls lookup().
         f->cancel = 1;
         if (f->plan_mtx.try_lock()) {
@@ -628,19 +696,22 @@ private:
     }
 
 private:
-    std::once_flag            init_once_;
+    std::once_flag            env_init_once_;
+    std::once_flag            exec_init_once_;
+    bool                      env_enabled_  = false;
     bool                      enabled_      = false;
     bool                      wait_for_gpu_ = false;
     bool                      env_set_      = false;
+    bool                      l1_env_set_   = false;
     bool                      stage2_       = true;
     bool                      defer_        = false;
+    bool                      stats_on_     = false;
     int                       repeat_       = 1;
     std::atomic<bool>         active_{true};  // preset default (configure())
     std::unique_ptr<Executor> executor_;
 
     std::mutex                                           mtx_;
     std::unordered_map<uint64_t, std::shared_ptr<Frame>> frames_;
-    std::atomic<uint64_t>                                gen_{0};  // bumped on every frames_ change
 
     std::mutex                         plan_q_mtx_;
     std::condition_variable            plan_cv_;

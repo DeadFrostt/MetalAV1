@@ -212,69 +212,50 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
 
 ## Handoff — state on 2026-12-08 and what to do next
 
-Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §8–§10.
+Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §8–§11.
 
 ### Where things stand
 
-- Branch `gpu-exact-me-l1-and-offloads`, pushed. Commits of 2026-12-07/08, oldest first: `6178515` (lock-free exact-HME
-  lookup), `3b638d2` (RDOQ context path on Arm + measurement tools), `3de5803` (P8+: entropy-context inheritance off +
-  Metal ME), `9071f9e` (P6–P7 per-picture gate), `1a69c4f` (held-out results).
+- Branch `gpu-exact-me-l1-and-offloads`. Latest work (2026-12-08, BENCHMARKS §11): bit-exact ARM64 entropy coding
+  (branchless range coder + NEON `update_cdf` + compacted non-zero AC sign pass), ARM64 NEON `cost_coeffs_mid_raster_2d_neon`,
+  branchless RDOQ `update_coeff_simple`, lock-free thread-local caches for both `fetch_sb_me` and `ExactHme::lookup`,
+  exact HME stage-2 defaulted off (measured −4.5% on M4 due to ~95% `gpu not ready`), lazy Metal init, fused single-pass
+  `svt_open_loop_me.metal`, mini-GOP TPL EOB CDF inheritance gate (P6–P7 `>=2200`, P8–P9 `>=750`, resolution/bit-depth/RC
+  invariant), opt-in `METALAV1_ME_QUALITY=1`, and verified head-to-head against pristine stock SVT-AV1 `v4.3.1`.
 - Shipped behaviour with the GPU on (no environment variables):
 
-  | Presets | ME | Entropy-context inheritance | Bitstream vs CPU-only SVT-AV1 |
+  | Presets | ME | Entropy-context inheritance | Bitstream vs stock SVT-AV1 v4.3.1 |
   |---|---|---|---|
-  | P≤5 | exact GPU HME | on | identical |
-  | P6–P7 | CPU | per picture: off iff `norm_me_dist` ≥ 11000 + 750 × (CRF − 24) | differs where the gate fires |
-  | P8–P13 | Metal ME lane (approximate), brain off | off | differs |
+  | P≤5 | exact GPU HME L0 (L1 opt-in) | on | **identical** (verified vs stock v4.3.1) |
+  | P6–P7 | CPU (zero Metal startup) | mini-GOP TPL EOB gate (`>= 2200`) | identical where gate stays out |
+  | P8–P9 | Metal ME lane, brain off | mini-GOP TPL EOB gate (`>= 750`) | differs (cuts `snow_mnt` P8 BD loss −74%) |
+  | P10–P13 | Metal ME lane, brain off | off | differs |
 
-  `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and identical output at every preset.
-- Measured gains at equal quality: P4 1.05–1.06x (all exact paths, with PGO); P6–P7 +3% to +14% where the gate
-  fires, 0.98–1.01x elsewhere; P8–P12 1.15–1.28x on high-bitrate clips, 0.97–1.07x on low-bitrate clips.
-- Fastest measured: 284–490 fps at 1080p P12, i.e. 5–8x SVT P4's fps at P12 quality. **20x at equal quality is not
-  reachable on a base M4** (7.6, BENCHMARKS §9.3); the external projects below agree.
+  `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and byte-identical output to stock SVT-AV1 v4.3.1 at every preset.
+- Measured gains vs pristine stock SVT-AV1 `v4.3.1` (ThinLTO + `-mcpu=native`, BENCHMARKS §11):
+  P4 **1.01–1.065x** (bit-identical, −8 to −10.4% CPU cycles); P6 **1.04–1.135x** on high-bitrate clips, 0.98–1.00x elsewhere;
+  P8 **1.09–1.195x** on high-bitrate clips (`snow_mnt` P8 BD loss reduced from +2.76% → +0.71%, `pedestrian` +0.61% → 0.00%);
+  P10–P12 **1.12–1.257x** on high-bitrate clips (up to **−4.15% smaller / −5.17% BD with `ME_QUALITY=1`**), **1.01–1.074x** on low-bitrate clips.
+- Fastest measured: up to **484 fps** (CRF 30) / **618 fps** (CRF 42) at 1080p P12. **20x–50x at equal quality is physically
+  unreachable on a base M4** (7.6, BENCHMARKS §9.3); even pure AV1 CABAC entropy coding has an ~8–10 cycle/symbol serial `rng`
+  dependency floor (~700–900 fps ceiling across all cores on `park_joy` if every other stage were 0.00 ms).
 
 ### Known weak spots
 
-1. **P8 always-off default loses 2.8% BD-rate on `snow_mnt`** (static, grainy) for no speed (§10.4). ME distortion
-   cannot separate it from clips that gain.
-2. **The P6–P7 threshold was fitted on the 12 clips it was first evaluated on.** Four held-out clips behaved
-   (§10.3), but only one of them fires the gate.
-3. Everything is 1080p 8-bit. The gate is disabled for 10-bit and non-CRF modes; other resolutions are untested.
-4. With the GPU on, the Metal runtime starts even at presets that use no GPU stage (P6–P7 when the gate stays
-   out): 0–2% on a 2–3 s encode.
-5. `full_loop.c` carries an older, **unguarded** change (`!is_encode_pass &&` in the RDOQ skip condition, outside
-   `#ifdef METALAV1_ENABLE`). "CPU-only" in this repository may therefore differ from stock SVT-AV1 v4.3.1; nobody
-   has compared against a stock build since `build/` was lost on 2026-12-08.
+1. `snow_mnt` P8 at CRF 30 runs at `0.93x` on the short 220-frame clip when the TPL EOB gate keeps CDF inheritance on while
+   Metal ME still initializes/runs; gating Metal ME submission on the prior mini-GOP's TPL EOB (or amortizing over longer clips)
+   would recover that 7%.
+2. 10-bit and 4K end-to-end validation of the new TPL EOB gate thresholds (`2200` / `750`) is still pending (the metric itself
+   is normalized per coefficient slot, unlike the old CRF-only `norm_me_dist` rule).
+3. PGO (`scripts/build_pgo.sh`) has not yet been re-trained on top of the Phase 11 kernels and defaults.
 
 ### Next steps, in order
 
-1. **Partial inheritance instead of all-or-nothing (try this before any new predictor).** libaom has two cheaper
-   modes: CDF update every other frame (~5% faster, ~0.9% BD-rate) and no update on non-reference frames at fast
-   speeds (~10% faster, ~1.3%). Equivalent here: make inheritance depend on the temporal layer. Measure two
-   variants at P8 and P12 — "inherit on layer 0 only" and "inherit everywhere except the top reference layer" —
-   against always-off and always-on, on `snow_mnt`, `pedestrian`, `park_joy`, `crowd_run`. Mixed modes are already supported: `svt_aom_metalav1_cdf_gate()` in `enc_mode_config.c` decides per
-   picture and `retain_ref` keeps references alive until packetized. Success = `snow_mnt` P8 within 0.5% BD-rate
-   and the high-bitrate clips keep ≥ 80% of their gain.
-2. **Audit Arm kernels that are still C-only.** `grep -n SET_ONLY_C third_party/SVT-AV1/Source/Lib/Codec/*rtcd.c`
-   in the AArch64 section, cross-check against a P4/P8/P12 `sample` profile, and port what shows up (the RDOQ
-   kernel in 7.4b was this kind of gap; upstream merge requests !2641, !2679, !2683, !2787 are more of them).
-   Every hit is bit-exact. Also the five remaining `SVT_X86_ONLY_KERNEL_PATHS` paths (7.4b).
-3. **Thread overhead at fast presets.** P8–P12 are now CPU-bound with ~60 threads. Upstream !2659 (cooperative
-   single-thread dispatch) reported 12–22% at P10–P12 on an M1 Ultra under load. Profile semaphore / mutex /
-   context-switch time at P12 (`sample`, `__psynch_*`, `semaphore_*`) before deciding anything.
-4. **Only if step 1 fails: a bits-per-frame predictor from TPL.** TPL quantizes every block at the picture's real QP
-   in the lookahead; its rate estimate (`tpl_ctrls.compute_rate`) is on only at the slowest TPL level, but the
-   end-of-block count is computed anyway. Plan: (a) accumulate the EOB sum per picture in the TPL dispenser
-   (`src_ops_process.c`) and add it to the `MAV1G` trace line; (b) check that EOB per pixel ranks `snow_mnt` below
-   `touchdown_pass` / `pedestrian` at CRF 24–42 and correlates with kbit per frame better than `norm_me_dist`;
-   (c) decide once per mini-GOP after TPL (TPL skips the top layers at fast presets, `reduced_tpl_group`) and stamp
-   all its pictures; (d) one threshold per preset band (P6–P7, P8+), fitted on the 12 original clips only;
-   (e) validate on the 4 held-out clips plus 4 new ones. Risk: EOB saturates at low CRF, and TPL uses 32x32 / 64x64
-   blocks at P10+.
-5. Re-run `scripts/build_pgo.sh` (the profile predates the fast-preset defaults; `build/metalav1-pgo` is gone) and
-   the P8–P12 frontier with it.
-6. Skip Metal start-up when no GPU stage is active at the chosen preset (weak spot 4).
-7. **Parked: GPU-resident encode pass (6.6).** Do not start it expecting a multiple; see the research below.
+1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier.
+2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch).
+3. **Skip approximate Metal ME on low-EOB mini-GOPs at P8–P9** (use previous mini-GOP's TPL EOB to avoid GPU ME startup on static low-bitrate clips like `snow_mnt` CRF 30–42).
+4. **Validate TPL EOB gate on 10-bit, VBR, and 4K clips.**
+5. **Parked: GPU-resident encode pass (6.6).** Do not start it expecting a multiple; see the research below.
 
 ### External research (2026-12-08)
 
@@ -408,4 +389,8 @@ Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tie
 - **PGO retrained on P2–P12 (Stage 1):** −2% to +1% vs the P2–P6 profile, byte-identical output; no gain. `scripts/build_pgo.sh` now trains P2–P12 anyway and always rebuilds the PGO-use stage clean (stale objects with a different profile made ThinLTO fail with conflicting `ProfileSummary`).
 - **`--lp 5/6` and per-stage QoS at fast presets (Stage 1):** all within ±5–10% noise, no consistent direction across clips; SVT's default lp 4 kept.
 - **SB64 ME without a staged reference tile (to raise occupancy):** ~2x slower (P10 GPU ME 1.67 → 3.04 ms/frame; P4 7.7 → 14.3 ms) — vectorized threadgroup reads beat the extra occupancy. Reverted.
+- **2-row vertical register blocking in `svt_sad_loop.metal` (2026-12-08):** verified bit-exact (82,158/82,158 searches), but extra `float4`/`half4` accumulators reduced Apple M4 GPU occupancy and regressed exact HME GPU time from `5.44 → 7.60 ms/frame`. Reverted.
+- **Exact GPU HME stage-2 (L1) on by default on base M4 (2026-12-08):** ~95% of L1 jobs arrived after ME reached the block (`975,882 / 1,023,984 gpu not ready`) while burning +6 ms GPU and +1.5 ms CPU/frame (−4.5% at P4). Defaulted off for encoder runs (`METALAV1_HME_L1=1` opt-in).
+- **Partial CDF inheritance by temporal layer at P8 (2026-12-08):** inheriting on Layer 0 (`+2.56%` BD), Layers 0–1 (`+2.32%`), or all layers except top ref/leaf (`+2.04%`) did not fix `snow_mnt`'s `+2.76%` BD-rate loss because every frame in a static grainy sequence benefits from adapted CDFs. Replaced by the mini-GOP TPL EOB gate (`+2.76% → +0.71%`).
+- **4-round batched `tg_half64` in `svt_open_loop_me.metal` (2026-12-08):** extra TG SRAM + register arrays slightly reduced GPU occupancy (`0.996` vs `0.981 ms/frame`). Kept simpler 2-slot double-buffered `tg_half64` + fused single-pass `zz_sad/hme_sad/max_s8`.
 

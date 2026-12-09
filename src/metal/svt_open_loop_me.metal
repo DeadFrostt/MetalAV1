@@ -394,13 +394,15 @@ kernel void svt_me_sb64_multip_u8(
     threadgroup half* tg_src = tg_mem;
     threadgroup half* tg_ref = tg_mem + src_elems;
 
-    threadgroup uint4 tg_half64[kSvtStrips][2];
+    threadgroup uint4 tg_half64[2][kSvtStrips][2];
     threadgroup uint  tg_best_sad[kSvtStrips][kSvtPartCount];
     threadgroup uint  tg_best_idx[kSvtStrips][kSvtPartCount];
     threadgroup uint  tg_zz_part[8];
     threadgroup uint  tg_sc_part[8];
+    threadgroup uint  tg_max8_zz[8];
+    threadgroup uint  tg_max8_sc[8];
     threadgroup int   tg_center[2];
-    threadgroup uint  tg_meta_vals[2]; // [0]=zz_sad, [1]=hme_sad
+    threadgroup uint  tg_meta_vals[3]; // [0]=zz_sad, [1]=hme_sad, [2]=max_s8
 
     // 1. Cooperatively load source 64x64 block (compact even rows if sub_sad=1)
     for (uint i = tid; i < src_elems; i += kSvtTgSize) {
@@ -428,101 +430,109 @@ kernel void svt_me_sb64_multip_u8(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Parallel (0,0) zz_sad and HME-center SAD across all 256 threads
-    // Clamp to actual visible block extent (b64_w x b64_h) and normalize by 4096/(b64_w*b64_h)
-    // to match SVT-AV1's init_zz_sad() on edge superblocks!
+    // Fused single-pass (0,0) zz_sad, HME-center SAD, and per-8x8 max SAD across all 256 threads
+    // (64 8x8 blocks x 4 adjacent lanes per block so each 8x8 SAD reduces via 2 SIMD shuffles,
+    // eliminating the separate second global-memory pass and 2 barriers).
     const uint b64_w = min(64u, params.width  - uint(org_x));
     const uint b64_h = min(64u, params.height - uint(org_y));
-    uint local_zz = 0;
-    uint local_sc = 0;
-    for (uint i = tid; i < src_elems; i += kSvtTgSize) {
-        uint r    = i >> 6;
-        uint c    = i & 63u;
-        uint r_px = r * row_step;
-        if (c < b64_w && r_px < b64_h) {
-            int sv   = int(tg_src[i]);
-            int ry0  = org_y + int(r_px);
-            int rx0  = org_x + int(c);
-            int off0 = int(params.ref_origin) + ry0 * int(params.ref_stride) + rx0;
-            local_zz += uint(abs(sv - int(ref[off0])));
-            if (hme_x != 0 || hme_y != 0) {
-                int off1 = int(params.ref_origin) + (ry0 + hme_y) * int(params.ref_stride) + (rx0 + hme_x);
-                local_sc += uint(abs(sv - int(ref[off1])));
+    const uint blk8  = tid >> 2;          // 0..63
+    const uint lane4 = tid & 3u;          // 0..3 within 8x8 block
+    const uint bx8   = (blk8 & 7u) << 3;
+    const uint by8   = (blk8 >> 3) << 3;
+    const uint by8_e = (blk8 >> 3) * rows8_eff;
+    const bool has_nz_hme = (hme_x != 0 || hme_y != 0);
+
+    uint local_zz = 0u;
+    uint local_sc = 0u;
+    uint part8_zz = 0u;
+    uint part8_sc = 0u;
+    for (uint r = lane4; r < rows8_eff; r += 4u) {
+        const uint r_px   = by8 + r * row_step;
+        const uint s_base = (by8_e + r) * 64u + bx8;
+        const int  ry0    = org_y + int(r_px);
+        const int  rx0    = org_x + int(bx8);
+        const int  off0   = int(params.ref_origin) + ry0 * int(params.ref_stride) + rx0;
+        const int  off1   = int(params.ref_origin) + (ry0 + hme_y) * int(params.ref_stride) + (rx0 + hme_x);
+        const bool row_vis = (r_px < b64_h);
+        #pragma unroll
+        for (uint c = 0u; c < 8u; ++c) {
+            const int  sv = int(tg_src[s_base + c]);
+            const uint d0 = uint(abs(sv - int(ref[off0 + int(c)])));
+            part8_zz += d0;
+            const bool vis = row_vis && (bx8 + c < b64_w);
+            if (vis) local_zz += d0;
+            if (has_nz_hme) {
+                const uint d1 = uint(abs(sv - int(ref[off1 + int(c)])));
+                part8_sc += d1;
+                if (vis) local_sc += d1;
             }
         }
     }
-    uint w_zz = simd_sum(local_zz);
-    uint w_sc = simd_sum(local_sc);
+    // Reduce each 8x8 block's 4 lane slices inside the SIMD-group (zero TG memory)
+    part8_zz += simd_shuffle_xor(part8_zz, 1);
+    part8_zz += simd_shuffle_xor(part8_zz, 2);
+    if (has_nz_hme) {
+        part8_sc += simd_shuffle_xor(part8_sc, 1);
+        part8_sc += simd_shuffle_xor(part8_sc, 2);
+    } else {
+        part8_sc = part8_zz;
+    }
+    const uint w_zz   = simd_sum(local_zz);
+    const uint w_sc   = simd_sum(local_sc);
+    const uint w_m8zz = simd_max(part8_zz);
+    const uint w_m8sc = simd_max(part8_sc);
     if ((tid & 31u) == 0u) {
-        tg_zz_part[tid >> 5] = w_zz;
-        tg_sc_part[tid >> 5] = w_sc;
+        const uint sg   = tid >> 5;
+        tg_zz_part[sg]  = w_zz;
+        tg_sc_part[sg]  = w_sc;
+        tg_max8_zz[sg]  = w_m8zz;
+        tg_max8_sc[sg]  = w_m8sc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        uint tot_zz = 0;
-        uint tot_sc = 0;
+        uint tot_zz = 0u, tot_sc = 0u;
+        uint m8_zz  = 0u, m8_sc  = 0u;
         #pragma unroll
         for (uint g = 0; g < 8; ++g) {
             tot_zz += tg_zz_part[g];
             tot_sc += tg_sc_part[g];
+            m8_zz   = max(m8_zz, tg_max8_zz[g]);
+            m8_sc   = max(m8_sc, tg_max8_sc[g]);
         }
         if (row_step == 2u) {
             tot_zz <<= 1;
             tot_sc <<= 1;
+            m8_zz  <<= 1;
+            m8_sc  <<= 1;
         }
         const uint area = max(1u, b64_w * b64_h);
         if (area < 4096u) {
             tot_zz = (tot_zz * 4096u) / area;
             tot_sc = (tot_sc * 4096u) / area;
         }
-        if (hme_x == 0 && hme_y == 0) {
+        if (!has_nz_hme) {
             tot_sc = tot_zz;
+            m8_sc  = m8_zz;
         }
         if (tot_zz <= tot_sc) {
             tg_center[0]    = 0;
             tg_center[1]    = 0;
             tg_meta_vals[1] = tot_zz;
+            tg_meta_vals[2] = m8_zz;
         } else {
             tg_center[0]    = hme_x;
             tg_center[1]    = hme_y;
             tg_meta_vals[1] = tot_sc;
+            tg_meta_vals[2] = m8_sc;
         }
         tg_meta_vals[0] = tot_zz;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const int sc_x = tg_center[0];
-    const int sc_y = tg_center[1];
-
-    // 2b. Per-SB max-8x8-SAD adaptive search-window shrinking (mirrors SVT-AV1 me_8x8_cost_var):
-    // Compute the 8x8 SAD at the chosen center (sc_x, sc_y) for ALL 64 8x8 blocks in parallel.
-    // Taking MAX across all 64 blocks guarantees that even a single moving 8x8 sub-block inside a
-    // mostly-static SB keeps the FULL search window (eliminating the testsrc2 trap!), while truly
-    // coherent SBs shrink dynamically to 9x5 or 17x9 — slashing 4K GPU latency 2.5x-4x!
-    threadgroup uint tg_max_s8[2];
-    if (tid < 64u) {
-        const uint bx8 = (tid & 7u) << 3;
-        const uint by8 = (tid >> 3) << 3;
-        const uint by8_eff = (tid >> 3) * rows8_eff;
-        uint s8_c = 0u;
-        for (uint r = 0u; r < rows8_eff; ++r) {
-            const uint s_off = (by8_eff + r) * 64u + bx8;
-            const int  r_off = int(params.ref_origin) + (org_y + sc_y + int(by8 + r * row_step)) * int(params.ref_stride)
-                             + (org_x + sc_x + int(bx8));
-            for (uint c = 0u; c < 8u; ++c) {
-                s8_c += uint(abs(int(tg_src[s_off + c]) - int(ref[r_off + int(c)])));
-            }
-        }
-        if (row_step == 2u) s8_c <<= 1;
-        uint w_max = simd_max(s8_c);
-        if ((tid & 31u) == 0u) {
-            tg_max_s8[tid >> 5] = w_max;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint max_s8 = max(tg_max_s8[0], tg_max_s8[1]);
+    const int  sc_x   = tg_center[0];
+    const int  sc_y   = tg_center[1];
+    const uint max_s8 = tg_meta_vals[2];
     int eff_rx = params.search_rx;
     int eff_ry = params.search_ry;
     if (max_s8 < 48u) {
@@ -694,20 +704,20 @@ kernel void svt_me_sb64_multip_u8(
             if (cx + 3u < sw && is_better_mv(s32.w, base_ci + 3u, b32_sad, b32_idx)) { b32_sad = s32.w; b32_idx = base_ci + 3u; }
         }
 
-        uint4 s64_half = s32 + svt_simd_xor_u4(s32, 4);
+        const uint bbuf = round & 1u;
+        uint4 s64_half  = s32 + svt_simd_xor_u4(s32, 4);
         if ((sub & 31u) == 0u) {
-            tg_half64[strip][half_id] = s64_half;
+            tg_half64[bbuf][strip][half_id] = s64_half;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (valid_g && sub == 0u) {
-            uint4 s64 = tg_half64[strip][0] + tg_half64[strip][1];
+            uint4 s64 = tg_half64[bbuf][strip][0] + tg_half64[bbuf][strip][1];
             if (is_better_mv(s64.x, base_ci + 0u, b64_sad, b64_idx)) { b64_sad = s64.x; b64_idx = base_ci + 0u; }
             if (cx + 1u < sw && is_better_mv(s64.y, base_ci + 1u, b64_sad, b64_idx)) { b64_sad = s64.y; b64_idx = base_ci + 1u; }
             if (cx + 2u < sw && is_better_mv(s64.z, base_ci + 2u, b64_sad, b64_idx)) { b64_sad = s64.z; b64_idx = base_ci + 2u; }
             if (cx + 3u < sw && is_better_mv(s64.w, base_ci + 3u, b64_sad, b64_idx)) { b64_sad = s64.w; b64_idx = base_ci + 3u; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Store directly in SVT-AV1's exact Z-order indices [0..84]!

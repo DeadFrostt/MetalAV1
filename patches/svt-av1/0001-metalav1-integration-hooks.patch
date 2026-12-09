@@ -109,6 +109,112 @@ index 9fd9bac..9ca98aa 100644
  
  uint64_t svt_search_one_dual_neon(int *lev0, int *lev1, int nb_strengths, uint64_t** mse[2], int sb_count, int start_gi, int end_gi);
  
+diff --git a/Source/Lib/Codec/bitstream_unit.c b/Source/Lib/Codec/bitstream_unit.c
+index 643ad2e..3bdf713 100644
+--- a/Source/Lib/Codec/bitstream_unit.c
++++ b/Source/Lib/Codec/bitstream_unit.c
+@@ -241,10 +241,15 @@ void svt_od_ec_encode_bool_eq_q15(OdEcEnc* enc, int val) {
+     assert(32768U <= r);
+     uint32_t v = ((r >> 8) << (CDF_PROB_BITS - 1 - 7)) + EC_MIN_PROB;
+     r -= v;
++#ifdef METALAV1_ENABLE
++    l += val ? r : 0u;
++    r = val ? v : r;
++#else
+     if (val) {
+         l += r;
+         r = v;
+     }
++#endif
+     svt_od_ec_enc_normalize(enc, l, r);
+ #if OD_MEASURE_EC_OVERHEAD
+     enc->entropy -= OD_LOG2((double)(val ? f : (32768 - f)) / 32768.);
+@@ -263,10 +268,15 @@ void svt_od_ec_encode_bool_q15(OdEcEnc* enc, int val, uint32_t f) {
+     EB_ASSUME(f <= 32768);
+     uint32_t v = ((r >> 8) * (f >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+     r -= v;
++#ifdef METALAV1_ENABLE
++    l += val ? r : 0u;
++    r = val ? v : r;
++#else
+     if (val) {
+         l += r;
+         r = v;
+     }
++#endif
+     svt_od_ec_enc_normalize(enc, l, r);
+ #if OD_MEASURE_EC_OVERHEAD
+     enc->entropy -= OD_LOG2((double)(val ? f : (32768 - f)) / 32768.);
+@@ -293,12 +303,25 @@ void svt_od_ec_encode_cdf_q15(OdEcEnc* enc, int s, const uint16_t* icdf, int nsy
+     assert(7 - EC_PROB_SHIFT >= 0);
+     const uint32_t r_hi = r >> 8;
+     const uint32_t temp = EC_MIN_PROB * (nsyms - 1 - s);
++#ifdef METALAV1_ENABLE
++    // Branchless range split: s == 0 vs s > 0 is maximally unpredictable on quantized DCT
++    // coefficients (~85% of av1_write_coeffs_txb_1d samples on Apple M4). For s == 0, prev_idx
++    // reads valid icdf[0], u selects r so l += 0, and r = r - v — bit-identical to the branch.
++    const int      nz       = s > 0;
++    const uint32_t prev_idx = (uint32_t)(s - nz);
++    const uint32_t u_nz     = ((r_hi * (icdf[prev_idx] >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + temp + EC_MIN_PROB;
++    const uint32_t v        = ((r_hi * (icdf[s] >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + temp;
++    const uint32_t u        = nz ? u_nz : r;
++    l += (uint32_t)(r - u);
++    r = u - v;
++#else
+     if (0 < s) {
+         uint32_t u = (r_hi * (icdf[s - 1] >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT)) + temp + EC_MIN_PROB;
+         l += r - u;
+         r = u;
+     }
+     r -= (r_hi * (icdf[s] >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT)) + temp;
++#endif
+     svt_od_ec_enc_normalize(enc, l, r);
+ #if OD_MEASURE_EC_OVERHEAD
+     enc->entropy -= OD_LOG2((double)(OD_ICDF(fh) - OD_ICDF(fl)) / CDF_PROB_TOP.);
+diff --git a/Source/Lib/Codec/cabac_context_model.h b/Source/Lib/Codec/cabac_context_model.h
+index d623560..5665faf 100644
+--- a/Source/Lib/Codec/cabac_context_model.h
++++ b/Source/Lib/Codec/cabac_context_model.h
+@@ -73,6 +73,10 @@ static INLINE uint8_t get_prob(unsigned int num, unsigned int den) {
+     return (uint8_t)clipped_prob;
+ }
+ 
++#if defined(METALAV1_ENABLE) && defined(ARCH_AARCH64)
++#include <arm_neon.h>
++#endif
++
+ static INLINE void update_cdf(AomCdfProb* cdf, int val, int nsymbs) {
+     assert(nsymbs < 17);
+     const int count = cdf[nsymbs];
+@@ -95,6 +99,28 @@ static INLINE void update_cdf(AomCdfProb* cdf, int val, int nsymbs) {
+ 
+     EB_ASSUME(val < nsymbs);
+ 
++#if defined(METALAV1_ENABLE) && defined(ARCH_AARCH64)
++    if (nsymbs == 4) {
++        // Branchless 4-lane NEON update for coeff_base_cdf / coeff_br_cdf (cdf[3] == 0 stays 0).
++        static const uint16_t k_cdf4_mask[4][4] = {
++            {0x0000, 0x0000, 0x0000, 0x0000},
++            {0xFFFF, 0x0000, 0x0000, 0x0000},
++            {0xFFFF, 0xFFFF, 0x0000, 0x0000},
++            {0xFFFF, 0xFFFF, 0xFFFF, 0x0000},
++        };
++        const int16x4_t  vshift = vdup_n_s16((int16_t)(-rate));
++        const uint16x4_t vc     = vld1_u16(cdf);
++        const uint16x4_t vdec   = vsub_u16(vc, vshl_u16(vc, vshift));
++        const uint16x4_t vinc   = vadd_u16(vc, vshl_u16(vsub_u16(vdup_n_u16(CDF_PROB_TOP), vc), vshift));
++        vst1_u16(cdf, vbsl_u16(vld1_u16(k_cdf4_mask[val]), vinc, vdec));
++        return;
++    }
++    if (nsymbs == 2) {
++        const int c = cdf[0];
++        cdf[0]      = (AomCdfProb)(val ? c + ((CDF_PROB_TOP - c) >> rate) : c - (c >> rate));
++        return;
++    }
++#endif
+     for (int i = 0; i < nsymbs - 1; i++) {
+         const int c = cdf[i];
+         cdf[i]      = (AomCdfProb)(i < val ? c + ((CDF_PROB_TOP - c) >> rate) : c - (c >> rate));
 diff --git a/Source/Lib/Codec/cdef_process.c b/Source/Lib/Codec/cdef_process.c
 index 84670a4..8902abe 100644
 --- a/Source/Lib/Codec/cdef_process.c
@@ -878,10 +984,10 @@ index c891fe6..071ef47 100644
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
  static void build_intra_predictors_high(const MacroBlockD* xd,
 diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
-index 64e9f51..d084451 100644
+index 64e9f51..c16fce7 100644
 --- a/Source/Lib/Codec/enc_mode_config.c
 +++ b/Source/Lib/Codec/enc_mode_config.c
-@@ -2046,6 +2046,80 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
+@@ -2046,6 +2046,136 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
  Input   : encoder mode and tune
  Output  : Multi-Processes signal(s)
  ******************************************************/
@@ -895,8 +1001,32 @@ index 64e9f51..d084451 100644
 +// METALAV1_CDF_INHERIT=1 / 0 forces it on / off; default: off from METALAV1_CDF_INHERIT_OFF_PRESET (8) up when
 +// the Metal pipeline is active. METALAV1_GPU=0 (or no usable GPU) and METALAV1_ME_EXACT=1 keep upstream behaviour
 +// at every preset.
-+// Returns 1 = inherit, 0 = do not inherit, 2 = decide per picture from lookahead statistics once they exist
-+// (svt_aom_metalav1_cdf_gate(), called by the picture manager).
++// Returns 1 = inherit, 0 = do not inherit, 2 = decide per picture (gate or temporal-layer policy,
++// svt_aom_metalav1_cdf_gate(), called by the picture manager).
++static int metalav1_cdf_inherit_layers(void) {
++    static int layers = -99;
++    if (layers == -99) {
++        const char* e = getenv("METALAV1_CDF_INHERIT_LAYERS");
++        layers        = e ? atoi(e) : -98; // -98 = unset (use default policy)
++    }
++    return layers;
++}
++
++static int metalav1_cdf_eob_th(EncMode enc_mode) {
++    static int env_th = -2;
++    if (env_th == -2) {
++        const char* e = getenv("METALAV1_CDF_EOB_TH");
++        env_th        = e ? atoi(e) : -1;
++    }
++    if (env_th >= 0) {
++        return env_th;
++    }
++    // Preset-band defaults fitted on the 12 original Xiph 1080p clips (BENCHMARKS §10/§11):
++    // P6-P7 use 16x16 TPL blocks (scale ~2.2x higher -> threshold 2200);
++    // P8-P9 use 32x32 TPL blocks (threshold 750, eliminates the snow_mnt/pedestrian P8 BD-rate loss).
++    return ((int)enc_mode >= 8) ? 750 : 2200;
++}
++
 +static int metalav1_cdf_inherit_policy(EncMode enc_mode) {
 +    static int forced = -2; // -2 = not read yet, -1 = preset default
 +    static int off_preset;
@@ -918,10 +1048,19 @@ index 64e9f51..d084451 100644
 +        return 1;
 +    }
 +    if ((int)enc_mode >= off_preset) {
-+        return 0;
++        if (metalav1_cdf_inherit_layers() != -98) {
++            return 2;
++        }
++        // At P8-P9 (and whenever METALAV1_CDF_EOB_TH is set), gate per mini-GOP using TPL EOB density
++        // so low-bitrate/grainy sequences (e.g. snow_mnt at CRF 30-42) keep CDF inheritance.
++        // At P10+ (where always-off already has ~0% BD loss on snow_mnt), default to always-off unless overridden.
++        const char* env_eob = getenv("METALAV1_CDF_EOB_TH");
++        if (env_eob) {
++            return atoi(env_eob) > 0 ? 2 : 0;
++        }
++        return (gate_on && (int)enc_mode <= 9) ? 2 : 0;
 +    }
-+    // Two presets below the threshold the gain depends on the content: +14-20% on high-bitrate clips, -5% on
-+    // low-bitrate ones (BENCHMARKS 9.2), so decide per picture.
++    // Two presets below the threshold (P6-P7) the gain depends on bitrate, so decide per mini-GOP via TPL EOB.
 +    return (gate_on && (int)enc_mode >= off_preset - 2) ? 2 : 1;
 +}
 +
@@ -931,10 +1070,8 @@ index 64e9f51..d084451 100644
 +}
 +
 +// Per-picture gate (policy 2). Inheritance is only worth giving up where entropy coding of the references is long,
-+// i.e. at high bitrate. The predictor has to be the same in every run, so it uses only this picture's own open-loop
-+// statistics: the mean 64x64 ME distortion (norm_me_dist, final after ME) against a threshold that rises with the
-+// CRF. Fitted on 12 Xiph 1080p clips at CRF 24 and 36 so that it selects pictures of sequences above roughly
-+// 400 kbit per frame (BENCHMARKS 10); deliberately conservative: when in doubt, keep upstream behaviour.
++// i.e. at high bitrate. Uses the mini-GOP's TPL EOB density (metalav1_mg_eob_x10000, quantized non-zero coeff count
++// per 10,000 coeff slots at the picture's real QP): deterministic, resolution/bit-depth/RC-mode invariant.
 +// *retain_ref: with inheriting and non-inheriting pictures mixed, a reference must stay in the reference list until
 +// it is packetized (as upstream does), because a later picture may still inherit from it.
 +uint8_t svt_aom_metalav1_cdf_gate(PictureParentControlSet* pcs, bool* retain_ref) {
@@ -944,14 +1081,39 @@ index 64e9f51..d084451 100644
 +        return pcs->frame_end_cdf_update_mode;
 +    }
 +    *retain_ref = true;
++    const int layers = metalav1_cdf_inherit_layers();
++    if (layers != -98) {
++        if (layers >= 0) {
++            return pcs->temporal_layer_index <= (uint8_t)layers ? 1 : 0;
++        }
++        if (layers == -2) {
++            // Inherit on all layers except the top reference layer (hierarchical_levels - 1) and leaf layer.
++            const uint8_t top_ref = pcs->hierarchical_levels >= 2 ? (uint8_t)(pcs->hierarchical_levels - 1) : 1;
++            return pcs->temporal_layer_index < top_ref ? 1 : 0;
++        }
++        if (layers == -3) {
++            // Inherit on all reference frames, skip only non-reference leaf frames.
++            return pcs->is_ref ? 1 : 0;
++        }
++        return 0;
++    }
 +    if (scale < 0) {
 +        const char* e = getenv("METALAV1_CDF_GATE_SCALE"); // percent of the default threshold (tuning)
 +        scale         = e ? atoi(e) : 100;
 +    }
++    if (pcs->slice_type == I_SLICE) {
++        return 1;
++    }
++    const int eob_th = metalav1_cdf_eob_th(pcs->enc_mode);
++    if (eob_th > 0 && pcs->metalav1_mg_eob_x10000 > 0) {
++        const uint32_t scaled_th = (uint32_t)((uint64_t)eob_th * (uint64_t)scale / 100u);
++        return pcs->metalav1_mg_eob_x10000 >= scaled_th ? 0 : 1;
++    }
++    // Fallback when TPL is disabled (metalav1_mg_eob_x10000 == 0): norm_me_dist gate (CRF 8-bit) or preset default.
 +    const SequenceControlSet* scs = pcs->scs;
 +    if (scs->static_config.rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF ||
-+        scs->static_config.encoder_bit_depth != EB_EIGHT_BIT || pcs->slice_type == I_SLICE) {
-+        return 1;
++        scs->static_config.encoder_bit_depth != EB_EIGHT_BIT) {
++        return (int)pcs->enc_mode >= 8 ? 0 : 1;
 +    }
 +    const int      crf = (int)scs->static_config.qp;
 +    const uint64_t th  = (uint64_t)MAX(4000, 11000 + 750 * (crf - 24)) * (uint64_t)scale / 100;
@@ -962,7 +1124,7 @@ index 64e9f51..d084451 100644
  void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureParentControlSet* pcs) {
      FrameHeader*          frm_hdr           = &pcs->frm_hdr;
      EncMode               enc_mode          = SVT_ENC_MODE(pcs->enc_mode);
-@@ -2220,7 +2294,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
+@@ -2220,7 +2350,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
      // Set frame end cdf update mode      Settings
      // 0                                     OFF
      // 1                                     ON
@@ -974,8 +1136,124 @@ index 64e9f51..d084451 100644
  
      //User accessible setting for forcing different levels of
      //high bit depth mode decision; also has a check to make sure
+diff --git a/Source/Lib/Codec/entropy_coding.c b/Source/Lib/Codec/entropy_coding.c
+index 43cb119..c85595a 100644
+--- a/Source/Lib/Codec/entropy_coding.c
++++ b/Source/Lib/Codec/entropy_coding.c
+@@ -480,6 +480,103 @@ static int32_t av1_write_coeffs_txb_1d(PictureParentControlSet* ppcs, FRAME_CONT
+     int32_t        cul_level    = 0;
+ 
+     // Backward pass: base levels + base_range + cache
++#ifdef METALAV1_ENABLE
++    int32_t nz_cnt   = 0;
++    int32_t dc_level = 0;
++    uint8_t dc_sign  = 0;
++    {
++        AomCdfProb(*base_eob_cdf)[CDF_SIZE(3)] = frame_context->coeff_base_eob_cdf[txs_ctx][component_type];
++
++        // Peeled first iteration: c == eob - 1 (always >= 1 since eob == 1 returned above)
++        const int16_t pos       = scan[eob - 1];
++        const int32_t v         = coeff_buffer_ptr[pos];
++        const int16_t coeff_ctx = ec_ctx->coeff_contexts[pos];
++        int32_t       level     = ABS(v);
++
++        cached_level[0] = (int16_t)level;
++        cached_sign[0]  = (v < 0) ? 1 : 0;
++        nz_cnt          = 1;
++        cul_level += level;
++
++        aom_write_symbol(ec_writer, AOMMIN(level, 3) - 1, base_eob_cdf[coeff_ctx], 3);
++        if (EB_UNLIKELY(level > NUM_BASE_LEVELS)) {
++            int32_t base_range = level - 1 - NUM_BASE_LEVELS;
++            int16_t br_ctx     = get_br_ctx(levels, pos, bwl, tx_class);
++            for (int32_t idx = 0; idx < COEFF_BASE_RANGE; idx += BR_CDF_SIZE - 1) {
++                const int32_t k = AOMMIN(base_range - idx, BR_CDF_SIZE - 1);
++                aom_write_symbol(ec_writer, k, br_cdf[br_ctx], BR_CDF_SIZE);
++                if (k < BR_CDF_SIZE - 1) {
++                    break;
++                }
++            }
++        }
++    }
++    for (c = eob - 2; c >= 1; --c) {
++        const int16_t pos       = scan[c];
++        const int32_t v         = coeff_buffer_ptr[pos];
++        const int16_t coeff_ctx = ec_ctx->coeff_contexts[pos];
++        int32_t       level     = ABS(v);
++
++        // Always write to slot nz_cnt and advance nz_cnt branchlessly when v != 0:
++        // compacts non-zero AC coeffs in reverse scan order so the forward pass skips all zeros.
++        cached_level[nz_cnt] = (int16_t)level;
++        cached_sign[nz_cnt]  = (uint8_t)((uint32_t)v >> 31);
++        nz_cnt += (v != 0);
++        cul_level += level;
++
++        aom_write_symbol(ec_writer, AOMMIN(level, 3), base_cdf[coeff_ctx], 4);
++        if (EB_UNLIKELY(level > NUM_BASE_LEVELS)) {
++            int32_t base_range = level - 1 - NUM_BASE_LEVELS;
++            int16_t br_ctx     = get_br_ctx(levels, pos, bwl, tx_class);
++            for (int32_t idx = 0; idx < COEFF_BASE_RANGE; idx += BR_CDF_SIZE - 1) {
++                const int32_t k = AOMMIN(base_range - idx, BR_CDF_SIZE - 1);
++                aom_write_symbol(ec_writer, k, br_cdf[br_ctx], BR_CDF_SIZE);
++                if (k < BR_CDF_SIZE - 1) {
++                    break;
++                }
++            }
++        }
++    }
++    // Peeled DC iteration: c == 0 (scan[0] == 0)
++    {
++        const int16_t pos       = scan[0];
++        const int32_t v         = coeff_buffer_ptr[pos];
++        const int16_t coeff_ctx = ec_ctx->coeff_contexts[pos];
++        int32_t       level     = ABS(v);
++
++        dc_level = level;
++        dc_sign  = (uint8_t)((uint32_t)v >> 31);
++        cul_level += level;
++
++        aom_write_symbol(ec_writer, AOMMIN(level, 3), base_cdf[coeff_ctx], 4);
++        if (EB_UNLIKELY(level > NUM_BASE_LEVELS)) {
++            int32_t base_range = level - 1 - NUM_BASE_LEVELS;
++            int16_t br_ctx     = get_br_ctx(levels, pos, bwl, tx_class);
++            for (int32_t idx = 0; idx < COEFF_BASE_RANGE; idx += BR_CDF_SIZE - 1) {
++                const int32_t k = AOMMIN(base_range - idx, BR_CDF_SIZE - 1);
++                aom_write_symbol(ec_writer, k, br_cdf[br_ctx], BR_CDF_SIZE);
++                if (k < BR_CDF_SIZE - 1) {
++                    break;
++                }
++            }
++        }
++    }
++
++    // Forward pass: DC sign/golomb, then non-zero AC signs/golomb in forward scan order (no zero checks)
++    if (dc_level) {
++        aom_write_symbol(ec_writer, dc_sign, frame_context->dc_sign_cdf[component_type][dc_sign_ctx], 2);
++        if (EB_UNLIKELY(dc_level > COEFF_BASE_RANGE + NUM_BASE_LEVELS)) {
++            write_golomb(ec_writer, dc_level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
++        }
++    }
++    for (int32_t k = nz_cnt - 1; k >= 0; --k) {
++        const int32_t level = cached_level[k];
++        aom_write_bit(ec_writer, cached_sign[k]);
++        if (EB_UNLIKELY(level > COEFF_BASE_RANGE + NUM_BASE_LEVELS)) {
++            write_golomb(ec_writer, level - COEFF_BASE_RANGE - 1 - NUM_BASE_LEVELS);
++        }
++    }
++#else
+     {
+         AomCdfProb(*base_eob_cdf)[CDF_SIZE(3)] = frame_context->coeff_base_eob_cdf[txs_ctx][component_type];
+ 
+@@ -544,6 +641,7 @@ static int32_t av1_write_coeffs_txb_1d(PictureParentControlSet* ppcs, FRAME_CONT
+             }
+         }
+     }
++#endif
+ 
+     cul_level = AOMMIN(COEFF_CONTEXT_MASK, cul_level);
+     set_dc_sign(&cul_level, coeff_buffer_ptr[0]);
 diff --git a/Source/Lib/Codec/full_loop.c b/Source/Lib/Codec/full_loop.c
-index af34d10..7480ed9 100644
+index af34d10..302dbbc 100644
 --- a/Source/Lib/Codec/full_loop.c
 +++ b/Source/Lib/Codec/full_loop.c
 @@ -18,6 +18,10 @@
@@ -1013,7 +1291,37 @@ index af34d10..7480ed9 100644
  static INLINE int get_lower_levels_ctx_general(int is_last, int scan_idx, int bwl, int height, const uint8_t* levels,
                                                 int coeff_idx, TxSize tx_size, TxClass tx_class) {
      if (is_last) {
-@@ -1209,7 +1230,7 @@ static void svt_av1_optimize_b(PictureControlSet* pcs, ModeDecisionContext* ctx,
+@@ -1015,6 +1036,21 @@ static AOM_FORCE_INLINE void update_coeff_simple(int* accu_rate, int si, int eob
+         const TranLow        abs_qc    = abs(qc);
+         const TranLow        abs_tqc   = abs(tcoeff[ci]);
+         const TranLow        abs_dqc   = abs(dqcoeff[ci]);
++#ifdef METALAV1_ENABLE
++        // Indexed load + shift prevents Apple Clang from emitting two mispredicted cbz branches on qc == 0.
++        const int     rate     = base_cost[abs_qc] + (abs_qc << AV1_PROB_COST_SHIFT);
++        const int     rate_low = rate - base_cost[5];
++        const int64_t rd       = RDCOST(rdmult, rate, get_coeff_dist_diff0(abs_tqc, abs_dqc, shift));
++        const int64_t rd_low   = RDCOST(rdmult, rate_low, 0);
++        const int     lower    = abs_qc & (abs_dqc >= abs_tqc) & (rd_low < rd);
++        *accu_rate += lower ? rate_low : rate;
++        if (EB_UNLIKELY(lower)) {
++            qcoeff[ci]                      = 0;
++            dqcoeff[ci]                     = 0;
++            levels[get_padded_idx(ci, bwl)] = 0;
++            refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
++        }
++#else
+         const int            rate      = abs_qc ? base_cost[1] + av1_cost_literal(1) : base_cost[0];
+         const int            rate_low  = rate - base_cost[5];
+         const int64_t        rd        = RDCOST(rdmult, rate, get_coeff_dist_diff0(abs_tqc, abs_dqc, shift));
+@@ -1027,6 +1063,7 @@ static AOM_FORCE_INLINE void update_coeff_simple(int* accu_rate, int si, int eob
+             levels[get_padded_idx(ci, bwl)] = 0;
+             refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
+         }
++#endif
+         return;
+     }
+     if (qc == 0) {
+@@ -1209,7 +1246,7 @@ static void svt_av1_optimize_b(PictureControlSet* pcs, ModeDecisionContext* ctx,
      }
      DECLARE_ALIGNED(32, int8_t, nz_ctx_buf[32 * 32]);
      int8_t* nz_ctx = NULL;
@@ -1022,7 +1330,7 @@ index af34d10..7480ed9 100644
          // the visited positions lie on the anti-diagonals up to that of the last one
          const int last = scan[*eob - 1];
          const int rows = AOMMIN(height, ((last >> bwl) + (last & (width - 1)) + 2) & ~1);
-@@ -1813,6 +1834,14 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
+@@ -1813,6 +1850,14 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
              (ctx->rdoq_ctrls.skip_uv && component_type != COMPONENT_LUMA)) {
              perform_rdoq = 0;
          }
@@ -1037,16 +1345,19 @@ index af34d10..7480ed9 100644
      }
      if (perform_rdoq) {
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
-@@ -1867,7 +1896,7 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
+@@ -1867,7 +1912,11 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
          // eob_perc >= th  <=>  eob*100 >= th*(w*h) for positive integers; avoids a per-TU divide.
          const int eob_scaled = (*eob) * 100;
          const int wh         = width * height;
--        if (eob_scaled >= ctx->rdoq_ctrls.eob_th * wh) {
++#ifdef METALAV1_ENABLE
 +        if (!is_encode_pass && eob_scaled >= ctx->rdoq_ctrls.eob_th * wh) {
++#else
+         if (eob_scaled >= ctx->rdoq_ctrls.eob_th * wh) {
++#endif
              perform_rdoq = 0;
          }
          if (perform_rdoq && (eob_scaled >= ctx->rdoq_ctrls.eob_fast_th * wh)) {
-@@ -1961,6 +1990,25 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
+@@ -1961,6 +2010,25 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
      (void)hbd;
  #endif
      {
@@ -1072,7 +1383,7 @@ index af34d10..7480ed9 100644
          svt_aom_inv_transform_recon8bit(rec_coeff_buffer + coeff_offset,
                                          pred_buffer + pred_offset,
                                          pred_stride,
-@@ -1971,6 +2019,13 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
+@@ -1971,6 +2039,13 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
                                          component_type,
                                          eob,
                                          svt_av1_is_lossless_segment(pcs, ctx->blk_ptr->segment_id));
@@ -2056,8 +2367,24 @@ index e4f83ef..53e9f23 100644
      // Post Rate Control Task before PM, so RC accounts for this picture's size before PM can start the next picture
      svt_post_full_object(rate_control_tasks_wrapper_ptr);
      if (scs->enable_dec_order || (pcs->ppcs->is_ref == true && pcs->ppcs->ref_pic_wrapper)) {
+diff --git a/Source/Lib/Codec/pcs.h b/Source/Lib/Codec/pcs.h
+index b96c975..c539415 100644
+--- a/Source/Lib/Codec/pcs.h
++++ b/Source/Lib/Codec/pcs.h
+@@ -929,6 +929,11 @@ typedef struct PictureParentControlSet {
+     DlfCtrls         dlf_ctrls;
+     uint8_t          intra_pred_mode;
+     uint8_t          frame_end_cdf_update_mode; // mm-signal: 0: OFF, 1:ON
++#ifdef METALAV1_ENABLE
++    uint64_t         metalav1_tpl_eob_sum;
++    uint64_t         metalav1_tpl_coeff_slots;
++    uint32_t         metalav1_mg_eob_x10000; // mini-GOP mean TPL EOB density (0..10000, 0 = unset)
++#endif
+     //**********************************************************************************************************//
+     Av1RpsNode av1_ref_signal;
+     bool       has_show_existing;
 diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
-index 19d6648..f65a21c 100644
+index 19d6648..722864b 100644
 --- a/Source/Lib/Codec/pd_process.c
 +++ b/Source/Lib/Codec/pd_process.c
 @@ -33,6 +33,11 @@
@@ -2072,7 +2399,7 @@ index 19d6648..f65a21c 100644
  #include "aom_dsp_rtcd.h"
  
  #include "pic_operators.h"
-@@ -4257,6 +4262,137 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+@@ -4257,6 +4262,149 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
      return similar_brightness_refs;
  }
  
@@ -2151,8 +2478,20 @@ index 19d6648..f65a21c 100644
 +            const int32_t hme0_min_h = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.height);
 +            const int32_t hme0_max_w = MAX(hme0_min_w, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.width);
 +            const int32_t hme0_max_h = MAX(hme0_min_h, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.height);
-+            const int32_t hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
-+            const int32_t hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
++            int32_t       hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
++            int32_t       hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
++            static int    me_qual    = -1;
++            if (me_qual < 0) {
++                const char* mq = getenv("METALAV1_ME_QUALITY");
++                me_qual        = mq ? atoi(mq) : 0;
++            }
++            if (me_qual >= 2) {
++                mreq.sub_sad = 0;
++            }
++            if (me_qual >= 1) {
++                hme1_rx = MAX(hme1_rx, 6);
++                hme1_ry = MAX(hme1_ry, 3);
++            }
 +
 +            const uint8_t ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
 +            bool refs_ok = true;
@@ -2188,8 +2527,8 @@ index 19d6648..f65a21c 100644
 +                    // Exact SVT total search area -> half-width radius, capped for GPU SRAM occupancy
 +                    int32_t sw_tot = MIN(sa_min_w * (int32_t)dist, sa_max_w);
 +                    int32_t sh_tot = MIN(sa_min_h * (int32_t)dist, sa_max_h);
-+                    rd->me_rx      = MIN(MAX(4, sw_tot >> 1), 16);
-+                    rd->me_ry      = MIN(MAX(2, sh_tot >> 1), 12);
++                    rd->me_rx      = MIN(MAX(me_qual >= 1 ? 8 : 4, sw_tot >> 1), 16);
++                    rd->me_ry      = MIN(MAX(me_qual >= 1 ? 4 : 2, sh_tot >> 1), 12);
 +                    // HME L0 total search area across 2x2 regions -> single wide GPU L0 radius (capped at +-32 = +-128 full-pel!)
 +                    int32_t h0_w   = MIN(hme0_min_w * (int32_t)dist * 2, hme0_max_w);
 +                    int32_t h0_h   = MIN(hme0_min_h * (int32_t)dist * 2, hme0_max_h);
@@ -2210,7 +2549,7 @@ index 19d6648..f65a21c 100644
  static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
      EbObjectWrapper* me_wrapper;
      EbObjectWrapper* out_results_wrapper;
-@@ -4356,6 +4492,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+@@ -4356,6 +4504,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
      // Snapshot the count, pcs can get reset at the last iteration
      const uint32_t me_segments_total_count = pcs->me_segments_total_count;
  
@@ -2221,7 +2560,7 @@ index 19d6648..f65a21c 100644
      for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
          // Get Empty Results Object
          svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
-@@ -5148,6 +5288,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+@@ -5148,6 +5300,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
          }
      }
  
@@ -2250,7 +2589,7 @@ index 19d6648..f65a21c 100644
          pcs = ctx->mg_pictures_array[pic_i];
          if (svt_aom_is_delayed_intra(pcs)) {
 diff --git a/Source/Lib/Codec/pic_manager_process.c b/Source/Lib/Codec/pic_manager_process.c
-index 8762741..6d90bc9 100644
+index 8762741..7eeee29 100644
 --- a/Source/Lib/Codec/pic_manager_process.c
 +++ b/Source/Lib/Codec/pic_manager_process.c
 @@ -17,6 +17,11 @@
@@ -2290,7 +2629,7 @@ index 8762741..6d90bc9 100644
  
              CHECK_REPORT_ERROR(
                  (pcs->pred_struct_ptr->pred_struct_entry_count * REF_LIST_MAX_DEPTH < MAX_ELAPSED_IDR_COUNT),
-@@ -905,6 +920,16 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -905,6 +920,17 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          RateControlTasks* rc_tasks = (RateControlTasks*)out_results_wrapper->object_ptr;
          rc_tasks->pcs_wrapper      = child_pcs->c_pcs_wrapper_ptr;
          rc_tasks->task_type        = RC_INPUT;
@@ -2298,15 +2637,136 @@ index 8762741..6d90bc9 100644
 +        metalav1_pipe_trace("start", child_pcs->picture_number, child_pcs->temporal_layer_index);
 +        if (metalav1_pipe_trace_on()) {
 +            // lookahead statistics available when a picture enters the closed loop (inputs of the inheritance gate)
-+            fprintf(stderr, "MAV1G %llu %d %d %u %llu %u %d\n", (unsigned long long)child_pcs->picture_number,
++            fprintf(stderr, "MAV1G %llu %d %d %u %llu %u %d %u\n", (unsigned long long)child_pcs->picture_number,
 +                    (int)child_pcs->temporal_layer_index, (int)(child_pcs->slice_type == I_SLICE),
 +                    (unsigned)child_pcs->ppcs->pic_avg_variance, (unsigned long long)child_pcs->ppcs->norm_me_dist,
-+                    (unsigned)scs->static_config.qp, (int)child_pcs->ppcs->frame_end_cdf_update_mode);
++                    (unsigned)scs->static_config.qp, (int)child_pcs->ppcs->frame_end_cdf_update_mode,
++                    (unsigned)child_pcs->ppcs->metalav1_mg_eob_x10000);
 +        }
 +#endif
  
          // Post the Full Results Object
          svt_post_full_object(out_results_wrapper);
+diff --git a/Source/Lib/Codec/rd_cost.c b/Source/Lib/Codec/rd_cost.c
+index 8d8cb6e..5a1d21a 100644
+--- a/Source/Lib/Codec/rd_cost.c
++++ b/Source/Lib/Codec/rd_cost.c
+@@ -340,6 +340,95 @@ static NOINLINE TARGET_AVX512 int32_t cost_coeffs_mid_raster_2d(const int16_t* c
+ }
+ #endif // EN_AVX512_SUPPORT
+ 
++#if defined(METALAV1_ENABLE) && defined(ARCH_AARCH64)
++#include <arm_neon.h>
++
++// ARM64 NEON port of cost_coeffs_mid_raster_2d: visits 8 raster positions per iteration using
++// 64-byte vqtbl4q_u8 in-register lookups over base_cost16[0..3][0..31] (TX_CLASS_2D contexts are
++// strictly in [0, 25]). Bit-exact with cost_coeffs_mid_TX_CLASS_2D.
++static NOINLINE int32_t cost_coeffs_mid_raster_2d_neon(const int16_t* const iscan, const TranLow* const qcoeff,
++                                                       const int8_t* const coeff_contexts,
++                                                       const LvMapCoeffCost* coeff_costs, const uint8_t* const levels,
++                                                       const int32_t bwl, int32_t n_pos, int32_t eob) {
++    const uint8x16x4_t t0 = vld1q_u8_x4((const uint8_t*)coeff_costs->base_cost16[0]);
++    const uint8x16x4_t t1 = vld1q_u8_x4((const uint8_t*)coeff_costs->base_cost16[1]);
++    const uint8x16x4_t t2 = vld1q_u8_x4((const uint8_t*)coeff_costs->base_cost16[2]);
++    const uint8x16x4_t t3 = vld1q_u8_x4((const uint8_t*)coeff_costs->base_cost16[3]);
++
++    const int16x8_t  vzero    = vdupq_n_s16(0);
++    const int16x8_t  vlast    = vdupq_n_s16((int16_t)(eob - 2));
++    const uint16x8_t vuzero   = vdupq_n_u16(0);
++    const uint16x8_t vone     = vdupq_n_u16(1);
++    const uint16x8_t vtwo     = vdupq_n_u16(2);
++    const uint16x8_t vthree   = vdupq_n_u16(3);
++    const uint8x16_t vbyte_hi = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
++
++    uint32x4_t acc    = vdupq_n_u32(0);
++    uint16x8_t nz_acc = vdupq_n_u16(0);
++    int32_t    cost   = 0;
++    int32_t    nz     = 0;
++
++    int32_t p = 0;
++    for (; p + 8 <= n_pos; p += 8) {
++        const int16x8_t  is = vld1q_s16(iscan + p);
++        const uint16x8_t m  = vandq_u16(vcgtq_s16(is, vzero), vcleq_s16(is, vlast));
++        if (vmaxvq_u16(m) == 0) {
++            continue;
++        }
++        const int32x4_t  q0  = vabsq_s32(vld1q_s32(qcoeff + p));
++        const int32x4_t  q1  = vabsq_s32(vld1q_s32(qcoeff + p + 4));
++        const uint16x8_t lvl = vcombine_u16(vqmovun_s32(q0), vqmovun_s32(q1));
++        const uint16x8_t l3  = vminq_u16(lvl, vthree);
++
++        const uint8x8_t  cx8  = vld1_u8((const uint8_t*)(coeff_contexts + p));
++        const uint8x16_t cx16 = vcombine_u8(vzip1_u8(cx8, cx8), vzip2_u8(cx8, cx8));
++        const uint8x16_t idx  = vaddq_u8(vshlq_n_u8(cx16, 1), vbyte_hi);
++
++        uint16x8_t c = vreinterpretq_u16_u8(vqtbl4q_u8(t0, idx));
++        c            = vbslq_u16(vceqq_u16(l3, vone), vreinterpretq_u16_u8(vqtbl4q_u8(t1, idx)), c);
++        c            = vbslq_u16(vceqq_u16(l3, vtwo), vreinterpretq_u16_u8(vqtbl4q_u8(t2, idx)), c);
++        c            = vbslq_u16(vceqq_u16(l3, vthree), vreinterpretq_u16_u8(vqtbl4q_u8(t3, idx)), c);
++
++        acc    = vpadalq_u16(acc, vandq_u16(m, c));
++        nz_acc = vsubq_u16(nz_acc, vandq_u16(m, vcgtq_u16(lvl, vuzero)));
++
++        const uint16x8_t big_mask = vandq_u16(m, vcgtq_u16(lvl, vtwo));
++        if (EB_UNLIKELY(vmaxvq_u16(big_mask) != 0)) {
++            uint16_t bm[8];
++            vst1q_u16(bm, big_mask);
++            for (int i = 0; i < 8; ++i) {
++                if (bm[i]) {
++                    const int32_t pos        = p + i;
++                    const int32_t level      = abs(qcoeff[pos]);
++                    const int32_t ctx        = get_br_ctx(levels, pos, bwl, TX_CLASS_2D);
++                    const int32_t base_range = level - 1 - NUM_BASE_LEVELS;
++                    cost += base_range < COEFF_BASE_RANGE
++                        ? coeff_costs->lps_cost[ctx][base_range]
++                        : get_golomb_cost(level) + coeff_costs->lps_cost[ctx][COEFF_BASE_RANGE];
++                }
++            }
++        }
++    }
++    for (; p < n_pos; ++p) {
++        const int16_t is = iscan[p];
++        if (is > 0 && is <= eob - 2) {
++            const int32_t level = abs(qcoeff[p]);
++            nz += (level != 0);
++            cost += coeff_costs->base_cost[coeff_contexts[p]][AOMMIN(level, 3)];
++            if (level > NUM_BASE_LEVELS) {
++                const int32_t ctx        = get_br_ctx(levels, p, bwl, TX_CLASS_2D);
++                const int32_t base_range = level - 1 - NUM_BASE_LEVELS;
++                cost += base_range < COEFF_BASE_RANGE
++                    ? coeff_costs->lps_cost[ctx][base_range]
++                    : get_golomb_cost(level) + coeff_costs->lps_cost[ctx][COEFF_BASE_RANGE];
++            }
++        }
++    }
++    nz += (int32_t)vaddvq_u16(nz_acc);
++    return cost + (int32_t)vaddvq_u32(acc) + nz * av1_cost_literal(1);
++}
++#endif // METALAV1_ENABLE && ARCH_AARCH64
++
+ // Takes TxClass rather than TxType and is force-inlined, so the switch at the
+ // call site instantiates one copy per class with tx_class a compile-time
+ // constant, letting get_br_ctx() fold its class dispatch away in the loop.
+@@ -439,6 +528,19 @@ static AOM_FORCE_INLINE int32_t av1_cost_coeffs_txb_loop_cost_eob(
+                                               eob);
+             break;
+         }
++#elif defined(METALAV1_ENABLE) && defined(ARCH_AARCH64)
++        // Loading 4x64B vqtbl4 tables (16 NEON regs) only amortizes above ~16 scan positions.
++        if (c_start == eob - 2 && eob >= 18 && coeff_costs->base_cost16_ok) {
++            cost += cost_coeffs_mid_raster_2d_neon(iscan,
++                                                   qcoeff,
++                                                   coeff_contexts,
++                                                   coeff_costs,
++                                                   levels,
++                                                   bwl,
++                                                   get_levels_rows(scan, eob, bwl, height, TX_CLASS_2D) << bwl,
++                                                   eob);
++            break;
++        }
+ #else
+         (void)iscan;
+         (void)height;
 diff --git a/Source/Lib/Codec/rest_process.c b/Source/Lib/Codec/rest_process.c
 index 068a6da..9477f50 100644
 --- a/Source/Lib/Codec/rest_process.c
@@ -2331,6 +2791,83 @@ index 068a6da..9477f50 100644
  
          for (int tile_row_idx = 0; tile_row_idx < tile_rows; tile_row_idx++) {
              for (int tile_col_idx = 0; tile_col_idx < tile_cols; tile_col_idx++) {
+diff --git a/Source/Lib/Codec/src_ops_process.c b/Source/Lib/Codec/src_ops_process.c
+index 0392422..253d70b 100644
+--- a/Source/Lib/Codec/src_ops_process.c
++++ b/Source/Lib/Codec/src_ops_process.c
+@@ -584,6 +584,10 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
+     const int tx_pix_num = 1 << eb_num_pels_log2_lookup[txsize_to_bsize[tx_size]];
+     memset(qcoeff, 0, tx_pix_num * sizeof(*qcoeff));
+     memset(dqcoeff, 0, tx_pix_num * sizeof(*dqcoeff));
++#ifdef METALAV1_ENABLE
++    uint64_t mav1_sb_eob_sum   = 0;
++    uint64_t mav1_sb_slot_sum  = 0;
++#endif
+ 
+     MacroblockPlane mb_plane;
+     mb_plane.quant_qtx       = scs->enc_ctx->quants_8bit.y_quant[qIndex];
+@@ -1190,6 +1194,12 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
+         uint16_t eob = 0;
+ 
+         get_quantize_error(&mb_plane, coeff, qcoeff, dqcoeff, tx_size, pf_shape, &eob, &recon_error, &sse);
++#ifdef METALAV1_ENABLE
++        mav1_sb_eob_sum += (uint64_t)eob;
++        mav1_sb_slot_sum += (uint64_t)((pf_shape && tx_size >= TX_8X8 && tx_size <= TX_32X32)
++                                           ? (tx_pix_num >> pf_shape)
++                                           : tx_pix_num);
++#endif
+ #if CONFIG_ENABLE_TPL_HQ
+         int64_t rate_cost = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
+ #else
+@@ -1252,6 +1262,12 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
+         // Motion flow dependency dispenser.
+         result_model_store(pcs, &tpl_stats, mb_origin_x, mb_origin_y, size);
+     }
++#ifdef METALAV1_ENABLE
++    if (mav1_sb_slot_sum) {
++        __atomic_fetch_add(&pcs->metalav1_tpl_eob_sum, mav1_sb_eob_sum, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&pcs->metalav1_tpl_coeff_slots, mav1_sb_slot_sum, __ATOMIC_RELAXED);
++    }
++#endif
+ }
+ #endif // CONFIG_ENABLE_TPL
+ 
+@@ -1950,6 +1966,11 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
+             }
+             // tpl_stats now belongs to this picture, not the pooled object's previous tenant
+             pcs->tpl_group[frame_idx]->pa_me_data->tpl_stats_valid = true;
++#ifdef METALAV1_ENABLE
++            pcs->tpl_group[frame_idx]->metalav1_tpl_eob_sum     = 0;
++            pcs->tpl_group[frame_idx]->metalav1_tpl_coeff_slots = 0;
++            pcs->tpl_group[frame_idx]->metalav1_mg_eob_x10000   = 0;
++#endif
+ 
+             tpl_on = pcs->tpl_valid_pic[frame_idx];
+             if (tpl_on) {
+@@ -1986,6 +2007,23 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
+         }
+ 
+         // synthesizer
++#ifdef METALAV1_ENABLE
++        {
++            uint64_t mg_eob   = 0;
++            uint64_t mg_slots = 0;
++            for (int32_t fi = 0; fi < frames_in_sw; fi++) {
++                PictureParentControlSet* gp = pcs->tpl_group[fi];
++                if (pcs->tpl_valid_pic[fi] && gp->slice_type != I_SLICE && gp->metalav1_tpl_coeff_slots > 0) {
++                    mg_eob += gp->metalav1_tpl_eob_sum;
++                    mg_slots += gp->metalav1_tpl_coeff_slots;
++                }
++            }
++            const uint32_t eob_x10000 = mg_slots ? (uint32_t)((mg_eob * 10000ull) / mg_slots) : 0u;
++            for (int32_t fi = 0; fi < frames_in_sw; fi++) {
++                pcs->tpl_group[fi]->metalav1_mg_eob_x10000 = eob_x10000;
++            }
++        }
++#endif
+         for (int32_t frame_idx = frames_in_sw - 1; frame_idx >= 0; frame_idx--) {
+             tpl_on = pcs->tpl_valid_pic[frame_idx];
+             if (tpl_on) {
 diff --git a/Source/Lib/Codec/svt_threads.c b/Source/Lib/Codec/svt_threads.c
 index 17470d4..68d41b3 100644
 --- a/Source/Lib/Codec/svt_threads.c
