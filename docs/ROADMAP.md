@@ -210,6 +210,109 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
   park_joy if the GPU were free) and by GPU time of the same order as the CPU path it replaces (BENCHMARKS §9.3);
   it can add to CPU throughput, not multiply it. 20x at equal quality is not reachable on a base M4.
 
+## Handoff — state on 2026-12-08 and what to do next
+
+Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §8–§10.
+
+### Where things stand
+
+- Branch `gpu-exact-me-l1-and-offloads`, pushed. Commits of 2026-12-07/08, oldest first: `6178515` (lock-free exact-HME
+  lookup), `3b638d2` (RDOQ context path on Arm + measurement tools), `3de5803` (P8+: entropy-context inheritance off +
+  Metal ME), `9071f9e` (P6–P7 per-picture gate), `1a69c4f` (held-out results).
+- Shipped behaviour with the GPU on (no environment variables):
+
+  | Presets | ME | Entropy-context inheritance | Bitstream vs CPU-only SVT-AV1 |
+  |---|---|---|---|
+  | P≤5 | exact GPU HME | on | identical |
+  | P6–P7 | CPU | per picture: off iff `norm_me_dist` ≥ 11000 + 750 × (CRF − 24) | differs where the gate fires |
+  | P8–P13 | Metal ME lane (approximate), brain off | off | differs |
+
+  `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and identical output at every preset.
+- Measured gains at equal quality: P4 1.05–1.06x (all exact paths, with PGO); P6–P7 +3% to +14% where the gate
+  fires, 0.98–1.01x elsewhere; P8–P12 1.15–1.28x on high-bitrate clips, 0.97–1.07x on low-bitrate clips.
+- Fastest measured: 284–490 fps at 1080p P12, i.e. 5–8x SVT P4's fps at P12 quality. **20x at equal quality is not
+  reachable on a base M4** (7.6, BENCHMARKS §9.3); the external projects below agree.
+
+### Known weak spots
+
+1. **P8 always-off default loses 2.8% BD-rate on `snow_mnt`** (static, grainy) for no speed (§10.4). ME distortion
+   cannot separate it from clips that gain.
+2. **The P6–P7 threshold was fitted on the 12 clips it was first evaluated on.** Four held-out clips behaved
+   (§10.3), but only one of them fires the gate.
+3. Everything is 1080p 8-bit. The gate is disabled for 10-bit and non-CRF modes; other resolutions are untested.
+4. With the GPU on, the Metal runtime starts even at presets that use no GPU stage (P6–P7 when the gate stays
+   out): 0–2% on a 2–3 s encode.
+5. `full_loop.c` carries an older, **unguarded** change (`!is_encode_pass &&` in the RDOQ skip condition, outside
+   `#ifdef METALAV1_ENABLE`). "CPU-only" in this repository may therefore differ from stock SVT-AV1 v4.3.1; nobody
+   has compared against a stock build since `build/` was lost on 2026-12-08.
+
+### Next steps, in order
+
+1. **Partial inheritance instead of all-or-nothing (try this before any new predictor).** libaom has two cheaper
+   modes: CDF update every other frame (~5% faster, ~0.9% BD-rate) and no update on non-reference frames at fast
+   speeds (~10% faster, ~1.3%). Equivalent here: make inheritance depend on the temporal layer. Measure two
+   variants at P8 and P12 — "inherit on layer 0 only" and "inherit everywhere except the top reference layer" —
+   against always-off and always-on, on `snow_mnt`, `pedestrian`, `park_joy`, `crowd_run`. Mixed modes are already supported: `svt_aom_metalav1_cdf_gate()` in `enc_mode_config.c` decides per
+   picture and `retain_ref` keeps references alive until packetized. Success = `snow_mnt` P8 within 0.5% BD-rate
+   and the high-bitrate clips keep ≥ 80% of their gain.
+2. **Audit Arm kernels that are still C-only.** `grep -n SET_ONLY_C third_party/SVT-AV1/Source/Lib/Codec/*rtcd.c`
+   in the AArch64 section, cross-check against a P4/P8/P12 `sample` profile, and port what shows up (the RDOQ
+   kernel in 7.4b was this kind of gap; upstream merge requests !2641, !2679, !2683, !2787 are more of them).
+   Every hit is bit-exact. Also the five remaining `SVT_X86_ONLY_KERNEL_PATHS` paths (7.4b).
+3. **Thread overhead at fast presets.** P8–P12 are now CPU-bound with ~60 threads. Upstream !2659 (cooperative
+   single-thread dispatch) reported 12–22% at P10–P12 on an M1 Ultra under load. Profile semaphore / mutex /
+   context-switch time at P12 (`sample`, `__psynch_*`, `semaphore_*`) before deciding anything.
+4. **Only if step 1 fails: a bits-per-frame predictor from TPL.** TPL quantizes every block at the picture's real QP
+   in the lookahead; its rate estimate (`tpl_ctrls.compute_rate`) is on only at the slowest TPL level, but the
+   end-of-block count is computed anyway. Plan: (a) accumulate the EOB sum per picture in the TPL dispenser
+   (`src_ops_process.c`) and add it to the `MAV1G` trace line; (b) check that EOB per pixel ranks `snow_mnt` below
+   `touchdown_pass` / `pedestrian` at CRF 24–42 and correlates with kbit per frame better than `norm_me_dist`;
+   (c) decide once per mini-GOP after TPL (TPL skips the top layers at fast presets, `reduced_tpl_group`) and stamp
+   all its pictures; (d) one threshold per preset band (P6–P7, P8+), fitted on the 12 original clips only;
+   (e) validate on the 4 held-out clips plus 4 new ones. Risk: EOB saturates at low CRF, and TPL uses 32x32 / 64x64
+   blocks at P10+.
+5. Re-run `scripts/build_pgo.sh` (the profile predates the fast-preset defaults; `build/metalav1-pgo` is gone) and
+   the P8–P12 frontier with it.
+6. Skip Metal start-up when no GPU stage is active at the chosen preset (weak spot 4).
+7. **Parked: GPU-resident encode pass (6.6).** Do not start it expecting a multiple; see the research below.
+
+### External research (2026-12-08)
+
+| Source | What it is | What it tells us |
+|---|---|---|
+| github.com/7drien/av1forGPU | Full AV1 *video* encoder in CUDA (hierarchical GOP, ME and mode decision on the GPU, CPU writes the bitstream), RTX 3060 Ti | By its own table: files about SVT P8 size, **7–47% slower than SVT P8**. The closest thing to our 6.6 plan, on a much stronger GPU, does not beat the CPU encoder. |
+| github.com/maddog107/av1gpu | AV1 *still image* (AVIF) encoder entirely on an NVIDIA GPU, entropy coding included | ~12x libaom on 16 threads at equal size. Works because independent images in flight hide the wavefront's serial dependencies; video has the reference chain instead. |
+| github.com/trprkkk/x265-GPU-accelerated | GPU ME candidates for x265, CPU keeps all decisions | ~1.3x only with exhaustive search, ~30% slower at preset medium. Same pattern as our ME offload. |
+| IISWC 2023, "Do Video Encoding Workloads Stress the Microarchitecture?" (lca.ece.utexas.edu/pubs/IISWC_2023_DoVideo.pdf) | Microarchitectural profile of SVT-AV1 | AV1 is slow because of instruction count, not microarchitectural inefficiency; branch misprediction is the largest single component. Matches RDOQ (7.4a). |
+| doi.org/10.1117/1.jei.31.3.033040 | Frame-parallel multithreading in libaom | 31% less encode time for 1.17% BD-rate by breaking cross-frame dependencies, including CDF updates. Same lever as 7.5. |
+| libaom `cdf-update-mode`, `disable_cdf_update_non_reference_frame` | Partial CDF update modes | Basis of next step 1. |
+| SVT-AV1 merge requests !2641, !2679, !2683, !2787, !2659; CHANGELOG 3.1–4.x | Arm kernels that were C-only; single-thread dispatch | Basis of next steps 2 and 3. |
+| tnzr.org/sme, github.com/tzakharko/m4-sme-exploration | M4 SME measurements | One SME unit per core cluster, confirmed independently. |
+| Apple platform state, late 2026 | VideoToolbox encoder list | No Apple chip encodes AV1 in hardware (decode only from M3 / A17 Pro). |
+
+### How to work on this machine
+
+- Build: AGENTS.md §4 into `build/metalav1` (Release, ThinLTO). `build/` is not committed and was lost once; clips
+  must be re-downloaded from media.xiph.org/video/derf/y4m/ into `build/test_clips/`:
+  `real_park_joy_1080p.y4m` = first 250 frames of `park_joy_1080p50` (`head -c $((36 + 250*3110406))`),
+  `real_pedestrian_1080p.y4m` = `pedestrian_area_1080p25`, `loop3_*` = that clip three times, first 300 frames of
+  `ducks_take_off`, `in_to_tree`, `old_town_cross`, `riverbed`, `station2`, `sunflower`, `tractor`, `blue_sky`,
+  full `crowd_run_1080p50` and `rush_hour_1080p25`; held-out: first 220 frames of `aspen`, `red_kayak`, `snow_mnt`,
+  `touchdown_pass` (`*_1080p.y4m`, 4:2:2 sources: convert with `ffmpeg -pix_fmt yuv420p -strict -1`).
+  Reference md5s (P4, CRF 30, `METALAV1_GPU=0`): park_joy 250 f `c91a8dfe`, pedestrian 375 f `4c7dee86`.
+- Tests: `ctest --test-dir build/metalav1` (8 tests, ~55 s).
+- Speed: `scripts/ab_matrix.py` (interleaved, best of N — use this, not single runs: the desktop adds ±10%).
+  CPU work: `tools/pe_time.c` (cycles). BD-rate: `scripts/frontier.py`, `scripts/run_frontier_p9.sh`,
+  `scripts/run_frontier_p10.sh`; trust their BD columns, not their fps columns, unless the machine is idle.
+  Pipeline latency: `METALAV1_PIPE_TRACE=1` + `scripts/pipe_trace.py` (`MAV1G` lines carry the gate's inputs).
+- **Power:** the benchmarks hold ten cores and the GPU at full load. On a 30 W charger the battery drains; use
+  ≥ 60 W or expect to stop.
+- Switches: `METALAV1_GPU`, `METALAV1_ME_EXACT`, `METALAV1_CDF_INHERIT`, `METALAV1_CDF_INHERIT_OFF_PRESET`,
+  `METALAV1_CDF_GATE`, `METALAV1_CDF_GATE_SCALE`, `METALAV1_HME_MAX_PRESET`, `METALAV1_HME_L1`,
+  `METALAV1_RDOQ_NZ_CTX`, `METALAV1_BRAIN`, `METALAV1_STATS`, `METALAV1_PIPE_TRACE`.
+- After editing inside `third_party/SVT-AV1/`: `scripts/sync_svt_patch.sh` (the submodule itself is not committed).
+- `AGENTS.md` and `docs/RESEARCH.md` are in `.gitignore`: they exist only on this machine.
+
 ## Phase 6 — "Fastest AV1 on Apple Silicon": Frontier Measurement + GPU-Resident Fast Lane [PAUSED 2026-12-05]
 
 Target (set 2026-12-05): **450–600 fps 1080p at BD-rate <= SVT P12** (fast tier) and **1.5–2x over P4 at matched BD-rate** (quality tier). 50x over P4 at equal quality is physically out of reach on M4 (~0.44 ms/frame incl. entropy coding) and will not be claimed.
