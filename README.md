@@ -82,9 +82,11 @@ ffmpeg -i video.ivf -i input.mp4 -map 0:v -map 1:a -c copy output.mkv
 ```
 
 Useful environment switches: `METALAV1_GPU=0|1`, `METALAV1_CDF_INHERIT=0|1` (entropy-context inheritance; with the GPU on it
-is off from preset 8 up and decided per picture at presets 6–7, see `docs/BENCHMARKS.md` §9–10), `METALAV1_STATS=1` (GPU timing summary), `METALAV1_ME_EXACT`
+is off from preset 8 up and decided per mini-GOP from TPL EOB density at presets 6–9, see `docs/BENCHMARKS.md` §9–11),
+`METALAV1_ME_EOB_GATE=0` (do not gate the approximate Metal ME lane at P8–P9: by default it is skipped for mini-GOPs
+where CDF inheritance stays on, which then run SVT's CPU ME with no Metal start-up), `METALAV1_STATS=1` (GPU timing summary), `METALAV1_ME_EXACT`
 (unset: exact GPU HME at presets ≤ 5; `1`: at every preset; `0`: legacy approximate GPU ME + lookahead hints, which
-change the bitstream), `METALAV1_HME_L1=0` (exact HME without the level-1 stage), `METALAV1_HME_ASYNC=1`
+change the bitstream), `METALAV1_HME_L1=1` (opt-in exact HME level-1 stage; off by default for encoder runs), `METALAV1_HME_ASYNC=1`
 (experimental: enumerate the exact-HME searches on a worker thread instead of SVT's serial picture-decision thread),
 `METALAV1_HME_VERIFY=1`
 (diagnostic: recompute every GPU window search on the CPU and count mismatches), `METALAV1_HME_WAIT=1` (testing: wait

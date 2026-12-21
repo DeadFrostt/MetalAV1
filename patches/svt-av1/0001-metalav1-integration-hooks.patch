@@ -522,7 +522,7 @@ index 43199ee..c16a37c 100644
              pcs->ppcs->avg_qp = ((pcs->ppcs->tot_qindex / pcs->ppcs->valid_qindex_area) + 2) >> 2;
          }
 diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
-index f367dff..86c5768 100644
+index f367dff..6d95942 100644
 --- a/Source/Lib/Codec/enc_dec_process.c
 +++ b/Source/Lib/Codec/enc_dec_process.c
 @@ -32,6 +32,11 @@
@@ -537,7 +537,100 @@ index f367dff..86c5768 100644
  
  static void copy_mv_rate(PictureControlSet* pcs, MdRateEstimationContext* dst_rate) {
      FrameHeader*                   frm_hdr  = &pcs->ppcs->frm_hdr;
-@@ -1964,6 +1969,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
+@@ -259,6 +264,20 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+         // The entire picture is provided by the MDC process, so
+         // no logic is necessary to clear input dependencies.
+         // Reset enc_dec segments
++#ifdef METALAV1_ENABLE
++        // Lock-free segment assignment: dependency counters are decremented atomically and a segment index is
++        // claimed with an atomic fetch_add, so finishing a segment takes no mutex (the per-row assignment_mutex
++        // was ~27% of all mutex calls at P10). acq_rel publishes the finished segment's writes to the thread
++        // that claims the next one; the order segments are claimed in is the same as under the mutex.
++        for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
++            __atomic_store_n(&segmentPtr->row_array[row_index].current_seg_index,
++                             segmentPtr->row_array[row_index].starting_seg_index,
++                             __ATOMIC_RELAXED);
++        }
++        *segmentInOutIndex  = __atomic_fetch_add(&segmentPtr->row_array[0].current_seg_index, 1, __ATOMIC_RELAXED);
++        taskPtr->input_type = ENCDEC_TASKS_CONTINUE;
++        continue_processing_flag = true;
++#else
+         for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
+             segmentPtr->row_array[row_index].current_seg_index = segmentPtr->row_array[row_index].starting_seg_index;
+         }
+@@ -268,14 +287,22 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+         taskPtr->input_type = ENCDEC_TASKS_CONTINUE;
+         ++segmentPtr->row_array[0].current_seg_index;
+         continue_processing_flag = true;
++#endif
+         break;
+ 
+     case ENCDEC_TASKS_ENCDEC_INPUT:
+         // Start on the assigned row immediately
++#ifdef METALAV1_ENABLE
++        *segmentInOutIndex = __atomic_fetch_add(
++            &segmentPtr->row_array[taskPtr->enc_dec_segment_row].current_seg_index, 1, __ATOMIC_RELAXED);
++        taskPtr->input_type      = ENCDEC_TASKS_CONTINUE;
++        continue_processing_flag = true;
++#else
+         *segmentInOutIndex  = segmentPtr->row_array[taskPtr->enc_dec_segment_row].current_seg_index;
+         taskPtr->input_type = ENCDEC_TASKS_CONTINUE;
+         ++segmentPtr->row_array[taskPtr->enc_dec_segment_row].current_seg_index;
+         continue_processing_flag = true;
++#endif
+         break;
+ 
+     case ENCDEC_TASKS_CONTINUE:
+@@ -288,6 +315,15 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+ 
+         // Right Neighbor
+         if (segment_index < segmentPtr->row_array[row_segment_index].ending_seg_index) {
++#ifdef METALAV1_ENABLE
++            if (__atomic_sub_fetch(&segmentPtr->dep_map.dependency_map[right_segment_index], 1, __ATOMIC_ACQ_REL) ==
++                0) {
++                *segmentInOutIndex = __atomic_fetch_add(
++                    &segmentPtr->row_array[row_segment_index].current_seg_index, 1, __ATOMIC_RELAXED);
++                self_assigned            = true;
++                continue_processing_flag = true;
++            }
++#else
+             svt_block_on_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
+ 
+             --segmentPtr->dep_map.dependency_map[right_segment_index];
+@@ -300,11 +336,24 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+             }
+ 
+             svt_release_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
++#endif
+         }
+ 
+         // Bottom-left Neighbor
+         if (row_segment_index < segmentPtr->segment_row_count - 1 &&
+             bottom_left_segment_index >= segmentPtr->row_array[row_segment_index + 1].starting_seg_index) {
++#ifdef METALAV1_ENABLE
++            if (__atomic_sub_fetch(&segmentPtr->dep_map.dependency_map[bottom_left_segment_index], 1,
++                                   __ATOMIC_ACQ_REL) == 0) {
++                if (self_assigned == true) {
++                    feedback_row_index = (int16_t)row_segment_index + 1;
++                } else {
++                    *segmentInOutIndex = __atomic_fetch_add(
++                        &segmentPtr->row_array[row_segment_index + 1].current_seg_index, 1, __ATOMIC_RELAXED);
++                    continue_processing_flag = true;
++                }
++            }
++#else
+             svt_block_on_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
+ 
+             --segmentPtr->dep_map.dependency_map[bottom_left_segment_index];
+@@ -319,6 +368,7 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+                 }
+             }
+             svt_release_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
++#endif
+         }
+ 
+         if (feedback_row_index > 0) {
+@@ -1964,6 +2014,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
      }
  }
  
@@ -666,7 +759,7 @@ index f367dff..86c5768 100644
  static void perform_pred_depth_refinement(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
                                            MdScan* mds, const int mi_row, const int mi_col) {
      // Get max/min PD0 selected block sizes
-@@ -2736,6 +2863,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2736,6 +2908,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
      ed_ctx->tile_group_index = enc_dec_tasks->tile_group_index;
      ed_ctx->coded_sb_count   = 0;
      segments_ptr             = pcs->enc_dec_segment_ctrl[ed_ctx->tile_group_index];
@@ -678,7 +771,7 @@ index f367dff..86c5768 100644
      // SB Constants
      uint8_t  sb_size                = (uint8_t)scs->sb_size;
      uint8_t  sb_size_log2           = (uint8_t)svt_log2f(sb_size);
-@@ -2809,6 +2941,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2809,6 +2986,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
  #endif
              }
          }
@@ -690,7 +783,7 @@ index f367dff..86c5768 100644
          // Segment-loop
          while (assign_enc_dec_segments(
                     segments_ptr, &segment_index, enc_dec_tasks, ed_ctx->enc_dec_feedback_fifo_ptr) == true) {
-@@ -2938,6 +3075,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2938,6 +3120,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      ed_ctx->md_ctx->is_subres_safe = (uint8_t)~0;
                      // Signal initialized here; if needed, will be set in md_encode_block before MDS3
                      md_ctx->need_hbd_comp_mds3 = 0;
@@ -744,7 +837,7 @@ index f367dff..86c5768 100644
                      bool skip_pd_pass_0 = (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_64x64 &&
                                             (scs->super_block_size == 64 || ed_ctx->md_ctx->max_block_size == 64)) ||
                          (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_32x32 &&
-@@ -3002,6 +3186,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3002,6 +3231,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                          if (md_ctx->pd0_ctrls.pd0_level < PD0_LVL_6) {
                              lpd1_detector_post_pd0(pcs, md_ctx, md_ctx->pc_tree);
                          }
@@ -760,7 +853,7 @@ index f367dff..86c5768 100644
                          // Force pred depth only for modes where that is not the default
                          if (md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1) {
                              ed_ctx->md_ctx->depth_refinement_ctrls.mode = PD0_DEPTH_PRED_PART_ONLY;
-@@ -3043,6 +3236,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3043,6 +3281,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      } else {
                          svt_aom_sig_deriv_enc_dec_default(pcs, ed_ctx->md_ctx);
                      }
@@ -848,7 +941,7 @@ index f367dff..86c5768 100644
                      // If there is only one depth and no NSQ search at PD1, then the partition structure
                      // is fixed.
                      md_ctx->fixed_partition = md_ctx->pred_depth_only && md_ctx->md_disallow_nsq_search;
-@@ -3175,6 +3449,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3175,6 +3494,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
          bool last_sb_flag = (pcs->sb_total_count == pcs->enc_dec_coded_sb_count);
          svt_release_mutex(pcs->intra_mutex);
  
@@ -858,7 +951,7 @@ index f367dff..86c5768 100644
          if (last_sb_flag) {
              bool do_recode = false;
              if (scs->enc_ctx->recode_loop != DISALLOW_RECODE) {
-@@ -3256,6 +3533,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3256,6 +3578,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                  svt_get_empty_object(ed_ctx->enc_dec_output_fifo_ptr, &enc_dec_results_wrapper);
                  enc_dec_results              = (EncDecResults*)enc_dec_results_wrapper->object_ptr;
                  enc_dec_results->pcs_wrapper = enc_dec_tasks->pcs_wrapper;
@@ -984,10 +1077,10 @@ index c891fe6..071ef47 100644
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
  static void build_intra_predictors_high(const MacroBlockD* xd,
 diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
-index 64e9f51..c16fce7 100644
+index 64e9f51..78595ea 100644
 --- a/Source/Lib/Codec/enc_mode_config.c
 +++ b/Source/Lib/Codec/enc_mode_config.c
-@@ -2046,6 +2046,136 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
+@@ -2046,6 +2046,165 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
  Input   : encoder mode and tune
  Output  : Multi-Processes signal(s)
  ******************************************************/
@@ -1119,12 +1212,41 @@ index 64e9f51..c16fce7 100644
 +    const uint64_t th  = (uint64_t)MAX(4000, 11000 + 750 * (crf - 24)) * (uint64_t)scale / 100;
 +    return pcs->norm_me_dist >= th ? 0 : 1;
 +}
++
++// Approximate-GPU-ME gate. The approximate Metal ME lane (P8+) only pays once entropy-context inheritance is off
++// (entropy coding off the reference chain, BENCHMARKS section 9). Where svt_aom_metalav1_cdf_gate() keeps
++// inheritance on -- low TPL EOB density mini-GOPs: static/grainy, low-bitrate content such as snow_mnt at
++// CRF 30-42 -- the encoder is CPU-bound on entropy coding and the GPU ME lane only adds Metal start-up and
++// contention (snow_mnt P8 measured 0.93x). Those pictures run SVT's own CPU ME instead, so they are byte-identical
++// to stock SVT-AV1. Must be called after svt_aom_metalav1_cdf_gate() set pcs->frame_end_cdf_update_mode (picture
++// manager, where lookahead's TPL EOB stamp is final). The decision is per picture but constant within a mini-GOP
++// (every picture carries the same TPL EOB density), so it is deterministic and independent of thread timing.
++// Returns 1 if the approximate GPU ME submission should be skipped for this picture.
++// METALAV1_ME_EOB_GATE=0 disables the gate. An explicit METALAV1_ME_EXACT=0 (approximate ME requested at every
++// preset) also bypasses it. P10+ is never gated: inheritance is off there and the lane measured a win even on
++// snow_mnt.
++int svt_aom_metalav1_me_eob_gate(const PictureParentControlSet* pcs) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("METALAV1_ME_EOB_GATE");
++        enabled       = e ? (atoi(e) != 0) : 1;
++    }
++    if (!enabled || (int)pcs->enc_mode < 8 || (int)pcs->enc_mode > 9) {
++        return 0;
++    }
++    const char* x = getenv("METALAV1_ME_EXACT");
++    if (x && atoi(x) == 0) {
++        return 0;
++    }
++    // Inheritance on for this picture => entropy coding is on the reference chain => CPU ME.
++    return pcs->frame_end_cdf_update_mode ? 1 : 0;
++}
 +#endif
 +
  void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureParentControlSet* pcs) {
      FrameHeader*          frm_hdr           = &pcs->frm_hdr;
      EncMode               enc_mode          = SVT_ENC_MODE(pcs->enc_mode);
-@@ -2220,7 +2350,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
+@@ -2220,7 +2379,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
      // Set frame end cdf update mode      Settings
      // 0                                     OFF
      // 1                                     ON
@@ -1398,7 +1520,7 @@ index af34d10..302dbbc 100644
  }
  
 diff --git a/Source/Lib/Codec/me_process.c b/Source/Lib/Codec/me_process.c
-index 1d4d2d0..fbb2747 100644
+index 1d4d2d0..9b1ca01 100644
 --- a/Source/Lib/Codec/me_process.c
 +++ b/Source/Lib/Codec/me_process.c
 @@ -33,6 +33,10 @@
@@ -1412,10 +1534,21 @@ index 1d4d2d0..fbb2747 100644
  
  /* --32x32-
  |00||01|
-@@ -268,6 +272,10 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
+@@ -264,10 +268,21 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
+ 
+                         if ((in_results_ptr->task_type == TASK_PAME) ||
+                             (in_results_ptr->task_type == TASK_SUPERRES_RE_ME)) {
++#ifdef METALAV1_ENABLE
++                            // Lock-free completion count: the acq_rel RMW publishes every ME thread's writes
++                            // to the thread that finishes the last 64x64 block, which runs GM below.
++                            if (__atomic_add_fetch(&pcs->me_processed_b64_count, 1, __ATOMIC_ACQ_REL) ==
++                                pcs->b64_total_count) {
++#else
+                             svt_block_on_mutex(pcs->me_processed_b64_mutex);
                              pcs->me_processed_b64_count++;
                              // We need to finish ME for all SBs to do GM
                              if (pcs->me_processed_b64_count == pcs->b64_total_count) {
++#endif
 +#ifdef METALAV1_ENABLE
 +                                metalav1_svt_release_frame_me(pcs->picture_number);
 +                                metalav1_hme_release(pcs->picture_number);
@@ -1423,6 +1556,16 @@ index 1d4d2d0..fbb2747 100644
  #if CONFIG_ENABLE_GLOBAL_MOTION
                                  if (pcs->gm_ctrls.enabled && (!pcs->gm_ctrls.pp_enabled || pcs->gm_pp_detected)) {
                                      svt_aom_global_motion_estimation(pcs, input_pic);
+@@ -279,7 +294,9 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
+                                 }
+                             }
+ 
++#ifndef METALAV1_ENABLE
+                             svt_release_mutex(pcs->me_processed_b64_mutex);
++#endif
+                         }
+                     }
+                 }
 diff --git a/Source/Lib/Codec/motion_estimation.c b/Source/Lib/Codec/motion_estimation.c
 index d395874..15582cc 100644
 --- a/Source/Lib/Codec/motion_estimation.c
@@ -2367,11 +2510,68 @@ index e4f83ef..53e9f23 100644
      // Post Rate Control Task before PM, so RC accounts for this picture's size before PM can start the next picture
      svt_post_full_object(rate_control_tasks_wrapper_ptr);
      if (scs->enable_dec_order || (pcs->ppcs->is_ref == true && pcs->ppcs->ref_pic_wrapper)) {
+diff --git a/Source/Lib/Codec/pcs.c b/Source/Lib/Codec/pcs.c
+index aa2371e..a6fd76c 100644
+--- a/Source/Lib/Codec/pcs.c
++++ b/Source/Lib/Codec/pcs.c
+@@ -1157,7 +1157,9 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
+     }
+ 
+     EB_FREE_ARRAY(obj->av1x);
++#ifndef METALAV1_ENABLE
+     EB_DESTROY_MUTEX(obj->me_processed_b64_mutex);
++#endif
+     EB_DESTROY_SEMAPHORE(obj->temp_filt_done_semaphore);
+     EB_DESTROY_MUTEX(obj->temp_filt_mutex);
+     EB_FREE_ARRAY(obj->tile_group_info);
+@@ -1169,7 +1171,9 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
+         EB_DELETE(obj->enhanced_downscaled_pic);
+     }
+     EB_DESTROY_SEMAPHORE(obj->tpl_disp_done_semaphore);
++#ifndef METALAV1_ENABLE
+     EB_DESTROY_MUTEX(obj->tpl_disp_mutex);
++#endif
+     uint16_t tile_cnt = 1; /*obj->tile_row_count * obj->tile_column_count;*/
+     EB_DELETE_PTR_ARRAY(obj->tpl_disp_segment_ctrl, tile_cnt);
+     if (obj->dg_detector) {
+@@ -1300,7 +1304,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
+ 
+     EB_MALLOC_ARRAY(object_ptr->me_8x8_cost_variance, object_ptr->b64_total_count);
+     // SB noise variance array
++#ifndef METALAV1_ENABLE
+     EB_CREATE_MUTEX(object_ptr->me_processed_b64_mutex);
++#endif
+     EB_CREATE_SEMAPHORE(object_ptr->temp_filt_done_semaphore, 0, 1);
+     EB_CREATE_MUTEX(object_ptr->temp_filt_mutex);
+     EB_MALLOC_ARRAY(object_ptr->av1_cm, 1);
+@@ -1308,7 +1314,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
+     EB_CREATE_MUTEX(object_ptr->pa_me_done.mutex);
+ 
+     EB_CREATE_SEMAPHORE(object_ptr->tpl_disp_done_semaphore, 0, 1);
++#ifndef METALAV1_ENABLE
+     EB_CREATE_MUTEX(object_ptr->tpl_disp_mutex);
++#endif
+ 
+     EB_MALLOC_ARRAY(object_ptr->tpl_disp_segment_ctrl, 1);
+     for (uint32_t tile_idx = 0; tile_idx < 1; tile_idx++) {
 diff --git a/Source/Lib/Codec/pcs.h b/Source/Lib/Codec/pcs.h
-index b96c975..c539415 100644
+index b96c975..c2d537c 100644
 --- a/Source/Lib/Codec/pcs.h
 +++ b/Source/Lib/Codec/pcs.h
-@@ -929,6 +929,11 @@ typedef struct PictureParentControlSet {
+@@ -898,8 +898,12 @@ typedef struct PictureParentControlSet {
+     bool               is_global_motion[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
+     WarpedMotionParams global_motion_estimation[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
+     int8_t             is_gm_on; //-1 invalid, 1: gm on in one of the ref frames,  0:gm off for all ref frames
++#ifdef METALAV1_ENABLE
++    uint16_t           me_processed_b64_count; // atomic completion counter (me_process.c), no mutex needed
++#else
+     uint16_t           me_processed_b64_count;
+     EbHandle           me_processed_b64_mutex;
++#endif
+     double             ts_duration;
+     double             r0;
+     // track pictures that are processd in two different TPL groups
+@@ -929,6 +933,11 @@ typedef struct PictureParentControlSet {
      DlfCtrls         dlf_ctrls;
      uint8_t          intra_pred_mode;
      uint8_t          frame_end_cdf_update_mode; // mm-signal: 0: OFF, 1:ON
@@ -2383,8 +2583,18 @@ index b96c975..c539415 100644
      //**********************************************************************************************************//
      Av1RpsNode av1_ref_signal;
      bool       has_show_existing;
+@@ -1128,7 +1137,9 @@ typedef struct PictureParentControlSet {
+     uint8_t     first_frame_in_minigop;
+     TplControls tpl_ctrls;
+     uint8_t     tpl_is_valid;
++#ifndef METALAV1_ENABLE
+     EbHandle    tpl_disp_mutex;
++#endif
+     // uint32_t         input_type;
+     int16_t  enc_dec_segment_row;
+     uint16_t tile_group_index;
 diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
-index 19d6648..722864b 100644
+index 19d6648..e23e458 100644
 --- a/Source/Lib/Codec/pd_process.c
 +++ b/Source/Lib/Codec/pd_process.c
 @@ -33,6 +33,11 @@
@@ -2399,14 +2609,13 @@ index 19d6648..722864b 100644
  #include "aom_dsp_rtcd.h"
  
  #include "pic_operators.h"
-@@ -4257,6 +4262,149 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+@@ -4257,6 +4262,170 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
      return similar_brightness_refs;
  }
  
 +#ifdef METALAV1_ENABLE
-+// MetalAV1: build the exact SVT open-loop ME request (per-preset/QP search areas from
-+// svt_aom_sig_deriv_me, refs, HME planes) for one picture and submit it to the GPU asynchronously.
-+// The pipeline dedupes by picture number, so calling it more than once per picture is harmless.
++// MetalAV1: queue the exact GPU HME window searches of one picture (pre-HME / HME level 0, see
++// svt_hme_bridge.h) and the optional GPU intra partition analysis. Runs on the picture-decision thread.
 +static void metalav1_submit_pcs_me(SequenceControlSet* scs, PictureParentControlSet* pcs) {
 +    // Stage 3a: intra pictures get the GPU open-loop intra partition analysis instead of ME.
 +    if (pcs->slice_type == I_SLICE && scs->b64_size == 64 && metalav1_svt_intra_part_enabled() &&
@@ -2423,7 +2632,7 @@ index 19d6648..722864b 100644
 +    }
 +    if (metalav1_svt_is_enabled() && pcs->slice_type != I_SLICE &&
 +        !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
-+        !svt_aom_is_pic_skipped(pcs) && pcs->pa_ref_pic_wrapper != NULL) {
++        !svt_aom_is_pic_skipped(pcs) && pcs->pa_ref_pic_wrapper != NULL && metalav1_hme_exact_enabled()) {
 +        EbPaReferenceObject* pa_ref = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
 +        if (pa_ref && pa_ref->input_padded_pic && pa_ref->input_padded_pic->y_buffer) {
 +            // Query SVT-AV1's exact per-preset/QP ME & HME configuration instead of hardcoding!
@@ -2431,117 +2640,139 @@ index 19d6648..722864b 100644
 +            memset(&tmp_me_ctx, 0, sizeof(tmp_me_ctx));
 +            tmp_me_ctx.me_type = ME_OPEN_LOOP;
 +            svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
-+            if (metalav1_hme_exact_enabled()) {
-+                // Exact mode: SVT's own ME runs on the CPU; only its window searches come from the GPU.
-+                // METALAV1_HME_ASYNC=1 moves the enumeration off this (serial) thread.
-+                if (metalav1_hme_deferred_enabled()) {
-+                    metalav1_exact_hme_submit_deferred(pcs, &tmp_me_ctx);
-+                } else {
-+                    metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
-+                }
-+                return;
-+            }
-+
-+            MetalAv1FrameMeRequest mreq;
-+            memset(&mreq, 0, sizeof(mreq));
-+            mreq.picture_number = pcs->picture_number;
-+            mreq.aligned_width  = pcs->aligned_width;
-+            mreq.aligned_height = pcs->aligned_height;
-+            mreq.sbs_x          = (pcs->aligned_width + scs->b64_size - 1) / scs->b64_size;
-+            mreq.sbs_y          = (pcs->aligned_height + scs->b64_size - 1) / scs->b64_size;
-+            mreq.sub_sad        = (tmp_me_ctx.me_search_method == SUB_SAD_SEARCH) ? 1 : 0;
-+            mreq.enable_hme_l0  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level0_flag;
-+            mreq.enable_hme_l1  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level1_flag;
-+            mreq.is_ref         = pcs->is_ref ? 1 : 0;
-+        mreq.enc_mode       = (uint8_t)scs->static_config.enc_mode;
-+            if (tmp_me_ctx.me_hme_prune_ctrls.enable_me_hme_ref_pruning &&
-+                tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th != (uint16_t)~0) {
-+                mreq.hme_prune_pct = tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th;
-+            }
-+
-+            EbPictureBufferDesc* sf = pa_ref->input_padded_pic;
-+            mreq.src_full = (MetalAv1PlaneDesc){sf->y_buffer, sf->width, sf->height, sf->y_stride, sf->border};
-+            if (pa_ref->quarter_downsampled_picture_ptr) {
-+                EbPictureBufferDesc* sq = pa_ref->quarter_downsampled_picture_ptr;
-+                mreq.src_quarter = (MetalAv1PlaneDesc){sq->y_buffer, sq->width, sq->height, sq->y_stride, sq->border};
-+            }
-+            if (pa_ref->sixteenth_downsampled_picture_ptr) {
-+                EbPictureBufferDesc* ss = pa_ref->sixteenth_downsampled_picture_ptr;
-+                mreq.src_sixteenth = (MetalAv1PlaneDesc){ss->y_buffer, ss->width, ss->height, ss->y_stride, ss->border};
-+            }
-+
-+            const int32_t sa_min_w   = MAX(8, (int32_t)tmp_me_ctx.me_sa.sa_min.width);
-+            const int32_t sa_min_h   = MAX(3, (int32_t)tmp_me_ctx.me_sa.sa_min.height);
-+            const int32_t sa_max_w   = MAX(sa_min_w, (int32_t)tmp_me_ctx.me_sa.sa_max.width);
-+            const int32_t sa_max_h   = MAX(sa_min_h, (int32_t)tmp_me_ctx.me_sa.sa_max.height);
-+            const int32_t hme0_min_w = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.width);
-+            const int32_t hme0_min_h = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.height);
-+            const int32_t hme0_max_w = MAX(hme0_min_w, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.width);
-+            const int32_t hme0_max_h = MAX(hme0_min_h, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.height);
-+            int32_t       hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
-+            int32_t       hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
-+            static int    me_qual    = -1;
-+            if (me_qual < 0) {
-+                const char* mq = getenv("METALAV1_ME_QUALITY");
-+                me_qual        = mq ? atoi(mq) : 0;
-+            }
-+            if (me_qual >= 2) {
-+                mreq.sub_sad = 0;
-+            }
-+            if (me_qual >= 1) {
-+                hme1_rx = MAX(hme1_rx, 6);
-+                hme1_ry = MAX(hme1_ry, 3);
-+            }
-+
-+            const uint8_t ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
-+            bool refs_ok = true;
-+            for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST && refs_ok; ++li) {
-+                for (uint8_t ri = 0; ri < ref_counts[li]; ++ri) {
-+                    if (mreq.num_refs >= METALAV1_SVT_MAX_TOTAL_REFS || !pcs->ref_pa_pic_ptr_array[li][ri]) {
-+                        refs_ok = false;
-+                        break;
-+                    }
-+                    EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
-+                    if (!robj || !robj->input_padded_pic || !robj->input_padded_pic->y_buffer) {
-+                        refs_ok = false;
-+                        break;
-+                    }
-+                    MetalAv1RefDesc* rd = &mreq.refs[mreq.num_refs++];
-+                    rd->picture_number  = robj->picture_number;
-+                    rd->list_index      = li;
-+                    rd->ref_index       = ri;
-+                    EbPictureBufferDesc* rf = robj->input_padded_pic;
-+                    rd->full = (MetalAv1PlaneDesc){rf->y_buffer, rf->width, rf->height, rf->y_stride, rf->border};
-+                    if (robj->quarter_downsampled_picture_ptr) {
-+                        EbPictureBufferDesc* rq = robj->quarter_downsampled_picture_ptr;
-+                        rd->quarter = (MetalAv1PlaneDesc){rq->y_buffer, rq->width, rq->height, rq->y_stride, rq->border};
-+                    }
-+                    if (robj->sixteenth_downsampled_picture_ptr) {
-+                        EbPictureBufferDesc* rs = robj->sixteenth_downsampled_picture_ptr;
-+                        rd->sixteenth = (MetalAv1PlaneDesc){rs->y_buffer, rs->width, rs->height, rs->y_stride, rs->border};
-+                    }
-+                    int64_t raw_dist = (int64_t)pcs->picture_number - (int64_t)robj->picture_number;
-+                    uint16_t abs_d   = (uint16_t)(raw_dist < 0 ? -raw_dist : raw_dist);
-+                    uint16_t dist    = svt_aom_get_scaled_picture_distance(abs_d);
-+                    if (dist < 1) dist = 1;
-+                    // Exact SVT total search area -> half-width radius, capped for GPU SRAM occupancy
-+                    int32_t sw_tot = MIN(sa_min_w * (int32_t)dist, sa_max_w);
-+                    int32_t sh_tot = MIN(sa_min_h * (int32_t)dist, sa_max_h);
-+                    rd->me_rx      = MIN(MAX(me_qual >= 1 ? 8 : 4, sw_tot >> 1), 16);
-+                    rd->me_ry      = MIN(MAX(me_qual >= 1 ? 4 : 2, sh_tot >> 1), 12);
-+                    // HME L0 total search area across 2x2 regions -> single wide GPU L0 radius (capped at +-32 = +-128 full-pel!)
-+                    int32_t h0_w   = MIN(hme0_min_w * (int32_t)dist * 2, hme0_max_w);
-+                    int32_t h0_h   = MIN(hme0_min_h * (int32_t)dist * 2, hme0_max_h);
-+                    rd->hme_l0_rx  = MIN(MAX(8, h0_w >> 1), 32);
-+                    rd->hme_l0_ry  = MIN(MAX(6, h0_h >> 1), 24);
-+                    rd->hme_l1_rx  = hme1_rx;
-+                    rd->hme_l1_ry  = hme1_ry;
-+                }
-+            }
-+            if (refs_ok && mreq.num_refs > 0) {
-+                metalav1_svt_submit_frame_me_async(&mreq);
++            // Exact mode: SVT's own ME runs on the CPU; only its window searches come from the GPU.
++            // METALAV1_HME_ASYNC=1 moves the enumeration off this (serial) thread.
++            if (metalav1_hme_deferred_enabled()) {
++                metalav1_exact_hme_submit_deferred(pcs, &tmp_me_ctx);
++            } else {
++                metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
 +            }
 +        }
++    }
++}
++
++// Approximate GPU ME lane (P8+ by default, or METALAV1_ME_EXACT=0): build SVT's per-preset/QP search areas
++// and the HME planes (svt_aom_sig_deriv_me) for one picture and submit them to the GPU asynchronously.
++// Called from the picture manager rather than the picture-decision thread: the lane only pays once
++// entropy-context inheritance is off, and whether it is off for this picture is decided there from the
++// mini-GOP's TPL EOB density, which lookahead stamps only after picture decision has already run (see
++// svt_aom_metalav1_me_eob_gate() in enc_mode_config.c). The pipeline dedupes by picture number, so calling
++// it more than once per picture is harmless.
++void metalav1_submit_pcs_me_approx(SequenceControlSet* scs, PictureParentControlSet* pcs) {
++    if (metalav1_hme_exact_enabled()) {
++        return;  // exact GPU HME lane owns the picture's ME (submitted from metalav1_submit_pcs_me)
++    }
++    if (!metalav1_svt_is_enabled() || pcs->slice_type == I_SLICE || pcs->frame_superres_enabled ||
++        pcs->frame_resize_enabled || svt_aom_is_pic_skipped(pcs) || pcs->pa_ref_pic_wrapper == NULL) {
++        return;
++    }
++    EbPaReferenceObject* pa_ref = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
++    if (!pa_ref || !pa_ref->input_padded_pic || !pa_ref->input_padded_pic->y_buffer) {
++        return;
++    }
++    MeContext tmp_me_ctx;
++    memset(&tmp_me_ctx, 0, sizeof(tmp_me_ctx));
++    tmp_me_ctx.me_type = ME_OPEN_LOOP;
++    svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
++
++    MetalAv1FrameMeRequest mreq;
++    memset(&mreq, 0, sizeof(mreq));
++    mreq.picture_number = pcs->picture_number;
++    mreq.aligned_width  = pcs->aligned_width;
++    mreq.aligned_height = pcs->aligned_height;
++    mreq.sbs_x          = (pcs->aligned_width + scs->b64_size - 1) / scs->b64_size;
++    mreq.sbs_y          = (pcs->aligned_height + scs->b64_size - 1) / scs->b64_size;
++    mreq.sub_sad        = (tmp_me_ctx.me_search_method == SUB_SAD_SEARCH) ? 1 : 0;
++    mreq.enable_hme_l0  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level0_flag;
++    mreq.enable_hme_l1  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level1_flag;
++    mreq.is_ref         = pcs->is_ref ? 1 : 0;
++    mreq.enc_mode       = (uint8_t)scs->static_config.enc_mode;
++    if (tmp_me_ctx.me_hme_prune_ctrls.enable_me_hme_ref_pruning &&
++        tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th != (uint16_t)~0) {
++        mreq.hme_prune_pct = tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th;
++    }
++
++    EbPictureBufferDesc* sf = pa_ref->input_padded_pic;
++    mreq.src_full = (MetalAv1PlaneDesc){sf->y_buffer, sf->width, sf->height, sf->y_stride, sf->border};
++    if (pa_ref->quarter_downsampled_picture_ptr) {
++        EbPictureBufferDesc* sq = pa_ref->quarter_downsampled_picture_ptr;
++        mreq.src_quarter = (MetalAv1PlaneDesc){sq->y_buffer, sq->width, sq->height, sq->y_stride, sq->border};
++    }
++    if (pa_ref->sixteenth_downsampled_picture_ptr) {
++        EbPictureBufferDesc* ss = pa_ref->sixteenth_downsampled_picture_ptr;
++        mreq.src_sixteenth = (MetalAv1PlaneDesc){ss->y_buffer, ss->width, ss->height, ss->y_stride, ss->border};
++    }
++
++    const int32_t sa_min_w   = MAX(8, (int32_t)tmp_me_ctx.me_sa.sa_min.width);
++    const int32_t sa_min_h   = MAX(3, (int32_t)tmp_me_ctx.me_sa.sa_min.height);
++    const int32_t sa_max_w   = MAX(sa_min_w, (int32_t)tmp_me_ctx.me_sa.sa_max.width);
++    const int32_t sa_max_h   = MAX(sa_min_h, (int32_t)tmp_me_ctx.me_sa.sa_max.height);
++    const int32_t hme0_min_w = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.width);
++    const int32_t hme0_min_h = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.height);
++    const int32_t hme0_max_w = MAX(hme0_min_w, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.width);
++    const int32_t hme0_max_h = MAX(hme0_min_h, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.height);
++    int32_t       hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
++    int32_t       hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
++    static int    me_qual    = -1;
++    if (me_qual < 0) {
++        const char* mq = getenv("METALAV1_ME_QUALITY");
++        me_qual        = mq ? atoi(mq) : 0;
++    }
++    if (me_qual >= 2) {
++        mreq.sub_sad = 0;
++    }
++    if (me_qual >= 1) {
++        hme1_rx = MAX(hme1_rx, 6);
++        hme1_ry = MAX(hme1_ry, 3);
++    }
++
++    const uint8_t ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
++    bool refs_ok = true;
++    for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST && refs_ok; ++li) {
++        for (uint8_t ri = 0; ri < ref_counts[li]; ++ri) {
++            if (mreq.num_refs >= METALAV1_SVT_MAX_TOTAL_REFS || !pcs->ref_pa_pic_ptr_array[li][ri]) {
++                refs_ok = false;
++                break;
++            }
++            EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
++            if (!robj || !robj->input_padded_pic || !robj->input_padded_pic->y_buffer) {
++                refs_ok = false;
++                break;
++            }
++            MetalAv1RefDesc* rd = &mreq.refs[mreq.num_refs++];
++            rd->picture_number  = robj->picture_number;
++            rd->list_index      = li;
++            rd->ref_index       = ri;
++            EbPictureBufferDesc* rf = robj->input_padded_pic;
++            rd->full = (MetalAv1PlaneDesc){rf->y_buffer, rf->width, rf->height, rf->y_stride, rf->border};
++            if (robj->quarter_downsampled_picture_ptr) {
++                EbPictureBufferDesc* rq = robj->quarter_downsampled_picture_ptr;
++                rd->quarter = (MetalAv1PlaneDesc){rq->y_buffer, rq->width, rq->height, rq->y_stride, rq->border};
++            }
++            if (robj->sixteenth_downsampled_picture_ptr) {
++                EbPictureBufferDesc* rs = robj->sixteenth_downsampled_picture_ptr;
++                rd->sixteenth = (MetalAv1PlaneDesc){rs->y_buffer, rs->width, rs->height, rs->y_stride, rs->border};
++            }
++            int64_t raw_dist = (int64_t)pcs->picture_number - (int64_t)robj->picture_number;
++            uint16_t abs_d   = (uint16_t)(raw_dist < 0 ? -raw_dist : raw_dist);
++            uint16_t dist    = svt_aom_get_scaled_picture_distance(abs_d);
++            if (dist < 1) dist = 1;
++            // Exact SVT total search area -> half-width radius, capped for GPU SRAM occupancy
++            int32_t sw_tot = MIN(sa_min_w * (int32_t)dist, sa_max_w);
++            int32_t sh_tot = MIN(sa_min_h * (int32_t)dist, sa_max_h);
++            rd->me_rx      = MIN(MAX(me_qual >= 1 ? 8 : 4, sw_tot >> 1), 16);
++            rd->me_ry      = MIN(MAX(me_qual >= 1 ? 4 : 2, sh_tot >> 1), 12);
++            // HME L0 total search area across 2x2 regions -> single wide GPU L0 radius (capped at +-32 = +-128 full-pel!)
++            int32_t h0_w   = MIN(hme0_min_w * (int32_t)dist * 2, hme0_max_w);
++            int32_t h0_h   = MIN(hme0_min_h * (int32_t)dist * 2, hme0_max_h);
++            rd->hme_l0_rx  = MIN(MAX(8, h0_w >> 1), 32);
++            rd->hme_l0_ry  = MIN(MAX(6, h0_h >> 1), 24);
++            rd->hme_l1_rx  = hme1_rx;
++            rd->hme_l1_ry  = hme1_ry;
++        }
++    }
++    if (refs_ok && mreq.num_refs > 0) {
++        metalav1_svt_submit_frame_me_async(&mreq);
 +    }
 +}
 +#endif
@@ -2549,7 +2780,7 @@ index 19d6648..722864b 100644
  static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
      EbObjectWrapper* me_wrapper;
      EbObjectWrapper* out_results_wrapper;
-@@ -4356,6 +4504,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+@@ -4356,6 +4525,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
      // Snapshot the count, pcs can get reset at the last iteration
      const uint32_t me_segments_total_count = pcs->me_segments_total_count;
  
@@ -2560,7 +2791,7 @@ index 19d6648..722864b 100644
      for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
          // Get Empty Results Object
          svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
-@@ -5148,6 +5300,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+@@ -5148,6 +5321,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
          }
      }
  
@@ -2589,10 +2820,10 @@ index 19d6648..722864b 100644
          pcs = ctx->mg_pictures_array[pic_i];
          if (svt_aom_is_delayed_intra(pcs)) {
 diff --git a/Source/Lib/Codec/pic_manager_process.c b/Source/Lib/Codec/pic_manager_process.c
-index 8762741..7eeee29 100644
+index 8762741..7dafced 100644
 --- a/Source/Lib/Codec/pic_manager_process.c
 +++ b/Source/Lib/Codec/pic_manager_process.c
-@@ -17,6 +17,11 @@
+@@ -17,6 +17,14 @@
  #include "pcs.h"
  #include "sequence_control_set.h"
  #include "pic_manager_process.h"
@@ -2600,11 +2831,14 @@ index 8762741..7eeee29 100644
 +#include "metalav1/svt_pipe_trace.h"
 +// enc_mode_config.c (its header has no include guard, so the prototype is repeated here)
 +uint8_t svt_aom_metalav1_cdf_gate(PictureParentControlSet* pcs, bool* retain_ref);
++int     svt_aom_metalav1_me_eob_gate(const PictureParentControlSet* pcs);
++// pd_process.c: approximate GPU ME lane (submitted here, after the gate below)
++void metalav1_submit_pcs_me_approx(SequenceControlSet* scs, PictureParentControlSet* pcs);
 +#endif
  #include "reference_object.h"
  #include "pic_demux_results.h"
  #include "pic_manager_queue.h"
-@@ -429,6 +434,12 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -429,6 +437,18 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              }
          }
  
@@ -2613,11 +2847,17 @@ index 8762741..7eeee29 100644
 +        // has read frame_end_cdf_update_mode yet.
 +        bool mav1_retain_ref           = false;
 +        pcs->frame_end_cdf_update_mode = svt_aom_metalav1_cdf_gate(pcs, &mav1_retain_ref);
++        // Approximate GPU ME lane: submitted here rather than on the picture-decision thread because the gate
++        // needs the mini-GOP's TPL EOB density (final only after lookahead) and the inheritance decision above.
++        // Skipped pictures simply run SVT's own CPU ME.
++        if (!svt_aom_metalav1_me_eob_gate(pcs)) {
++            metalav1_submit_pcs_me_approx(scs, pcs);
++        }
 +#endif
          // Overlay pics should be NREF
          if (pcs->is_ref) {
              svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
-@@ -454,7 +465,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -454,7 +474,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              ref_entry->decode_order                  = pcs->decode_order;
              ref_entry->refresh_frame_mask            = pcs->av1_ref_signal.refresh_frame_mask;
              ref_entry->dec_order_of_last_ref         = UINT64_MAX;
@@ -2629,7 +2869,7 @@ index 8762741..7eeee29 100644
  
              CHECK_REPORT_ERROR(
                  (pcs->pred_struct_ptr->pred_struct_entry_count * REF_LIST_MAX_DEPTH < MAX_ELAPSED_IDR_COUNT),
-@@ -905,6 +920,17 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -905,6 +929,17 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          RateControlTasks* rc_tasks = (RateControlTasks*)out_results_wrapper->object_ptr;
          rc_tasks->pcs_wrapper      = child_pcs->c_pcs_wrapper_ptr;
          rc_tasks->task_type        = RC_INPUT;
@@ -2792,7 +3032,7 @@ index 068a6da..9477f50 100644
          for (int tile_row_idx = 0; tile_row_idx < tile_rows; tile_row_idx++) {
              for (int tile_col_idx = 0; tile_col_idx < tile_cols; tile_col_idx++) {
 diff --git a/Source/Lib/Codec/src_ops_process.c b/Source/Lib/Codec/src_ops_process.c
-index 0392422..253d70b 100644
+index 0392422..fcf93e1 100644
 --- a/Source/Lib/Codec/src_ops_process.c
 +++ b/Source/Lib/Codec/src_ops_process.c
 @@ -584,6 +584,10 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
@@ -2832,7 +3072,97 @@ index 0392422..253d70b 100644
  }
  #endif // CONFIG_ENABLE_TPL
  
-@@ -1950,6 +1966,11 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
+@@ -1285,6 +1301,17 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+ 
+         // The entire picture is provided by the MDC process, so
+         //   no logic is necessary to clear input dependencies.
++#ifdef METALAV1_ENABLE
++        // Lock-free segment assignment (same scheme as assign_enc_dec_segments in enc_dec_process.c).
++        for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
++            __atomic_store_n(&segmentPtr->row_array[row_index].current_seg_index,
++                             segmentPtr->row_array[row_index].starting_seg_index,
++                             __ATOMIC_RELAXED);
++        }
++        *segmentInOutIndex  = __atomic_fetch_add(&segmentPtr->row_array[0].current_seg_index, 1, __ATOMIC_RELAXED);
++        taskPtr->input_type = TPL_TASKS_CONTINUE;
++        continue_processing_flag = true;
++#else
+         for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
+             segmentPtr->row_array[row_index].current_seg_index = segmentPtr->row_array[row_index].starting_seg_index;
+         }
+@@ -1294,14 +1321,22 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+         taskPtr->input_type = TPL_TASKS_CONTINUE;
+         ++segmentPtr->row_array[0].current_seg_index;
+         continue_processing_flag = true;
++#endif
+         break;
+ 
+     case TPL_TASKS_ENCDEC_INPUT:
+         // Start on the assigned row immediately
++#ifdef METALAV1_ENABLE
++        *segmentInOutIndex = __atomic_fetch_add(
++            &segmentPtr->row_array[taskPtr->enc_dec_segment_row].current_seg_index, 1, __ATOMIC_RELAXED);
++        taskPtr->input_type      = TPL_TASKS_CONTINUE;
++        continue_processing_flag = true;
++#else
+         *segmentInOutIndex  = segmentPtr->row_array[taskPtr->enc_dec_segment_row].current_seg_index;
+         taskPtr->input_type = TPL_TASKS_CONTINUE;
+         ++segmentPtr->row_array[taskPtr->enc_dec_segment_row].current_seg_index;
+         continue_processing_flag = true;
++#endif
+         break;
+ 
+     case TPL_TASKS_CONTINUE:
+@@ -1315,6 +1350,15 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+ 
+         // Right Neighbor
+         if (segment_index < segmentPtr->row_array[row_segment_index].ending_seg_index) {
++#ifdef METALAV1_ENABLE
++            if (__atomic_sub_fetch(&segmentPtr->dep_map.dependency_map[right_segment_index], 1, __ATOMIC_ACQ_REL) ==
++                0) {
++                *segmentInOutIndex = __atomic_fetch_add(
++                    &segmentPtr->row_array[row_segment_index].current_seg_index, 1, __ATOMIC_RELAXED);
++                self_assigned            = true;
++                continue_processing_flag = true;
++            }
++#else
+             svt_block_on_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
+ 
+             --segmentPtr->dep_map.dependency_map[right_segment_index];
+@@ -1327,11 +1371,24 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+             }
+ 
+             svt_release_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
++#endif
+         }
+ 
+         // Bottom-left Neighbor
+         if (row_segment_index < segmentPtr->segment_row_count - 1 &&
+             bottom_left_segment_index >= segmentPtr->row_array[row_segment_index + 1].starting_seg_index) {
++#ifdef METALAV1_ENABLE
++            if (__atomic_sub_fetch(&segmentPtr->dep_map.dependency_map[bottom_left_segment_index], 1,
++                                   __ATOMIC_ACQ_REL) == 0) {
++                if (self_assigned == true) {
++                    feedback_row_index = (int16_t)row_segment_index + 1;
++                } else {
++                    *segmentInOutIndex = __atomic_fetch_add(
++                        &segmentPtr->row_array[row_segment_index + 1].current_seg_index, 1, __ATOMIC_RELAXED);
++                    continue_processing_flag = true;
++                }
++            }
++#else
+             svt_block_on_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
+ 
+             --segmentPtr->dep_map.dependency_map[bottom_left_segment_index];
+@@ -1346,6 +1403,7 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+                 }
+             }
+             svt_release_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
++#endif
+         }
+ 
+         if (feedback_row_index > 0) {
+@@ -1950,6 +2008,11 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
              }
              // tpl_stats now belongs to this picture, not the pooled object's previous tenant
              pcs->tpl_group[frame_idx]->pa_me_data->tpl_stats_valid = true;
@@ -2844,7 +3174,7 @@ index 0392422..253d70b 100644
  
              tpl_on = pcs->tpl_valid_pic[frame_idx];
              if (tpl_on) {
-@@ -1986,6 +2007,23 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
+@@ -1986,6 +2049,23 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
          }
  
          // synthesizer
@@ -2868,6 +3198,25 @@ index 0392422..253d70b 100644
          for (int32_t frame_idx = frames_in_sw - 1; frame_idx >= 0; frame_idx--) {
              tpl_on = pcs->tpl_valid_pic[frame_idx];
              if (tpl_on) {
+@@ -2168,11 +2248,18 @@ EbErrorType svt_aom_tpl_disp_kernel_iter(void* context) {
+             }
+         }
+ 
++#ifdef METALAV1_ENABLE
++        // Lock-free completion count: acq_rel publishes every TPL task's writes to the task that finishes last.
++        const uint16_t mav1_tpl_done = __atomic_add_fetch(
++            &pcs->tpl_disp_coded_sb_count, (uint16_t)context_ptr->coded_sb_count, __ATOMIC_ACQ_REL);
++        const bool last_sb_flag = (pcs->b64_total_count == mav1_tpl_done);
++#else
+         svt_block_on_mutex(pcs->tpl_disp_mutex);
+         pcs->tpl_disp_coded_sb_count += (uint32_t)context_ptr->coded_sb_count;
+         bool last_sb_flag = (pcs->b64_total_count == pcs->tpl_disp_coded_sb_count);
+ 
+         svt_release_mutex(pcs->tpl_disp_mutex);
++#endif
+         if (last_sb_flag) {
+             svt_post_semaphore(pcs->tpl_disp_done_semaphore);
+         }
 diff --git a/Source/Lib/Codec/svt_threads.c b/Source/Lib/Codec/svt_threads.c
 index 17470d4..68d41b3 100644
 --- a/Source/Lib/Codec/svt_threads.c
