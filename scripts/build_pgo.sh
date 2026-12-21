@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build Apple Clang ThinLTO + PGO MetalAV1 encoder on Apple Silicon
-# Exercises BOTH CPU (GPU=0) and Metal GPU (GPU=1) paths across P2/P4/P6 on real video
-# so no hot paths get size-optimized (per SVT-AV1 MR !2254).
+# Exercises BOTH CPU (GPU=0) and default Metal GPU (GPU=1) paths across P2..P12 on real video
+# so no hot paths get size-optimized (per SVT-AV1 MR !2254). The GPU arm runs the shipped defaults
+# only: no METALAV1_BRAIN override (the brain is off by default at every preset since Phase 11;
+# forcing it on trained the P6/P8 profile on brain-on code that default encodes never run).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,13 +37,14 @@ for clip in "${TRAIN_CLIP_1}" "${TRAIN_CLIP_2}"; do
   [ -f "${clip}" ] || continue
   base="$(basename "${clip}" .y4m)"
   # Train slow AND fast presets (P8-P12 code paths differ a lot from P2-P6), CPU and GPU arms.
+  # The GPU arm uses the shipped defaults (exact HME at P<=5, approximate ME lane at P8+ with the
+  # TPL-EOB gates, brain off); QOS=1 matches the GPU arm of frontier.py.
   for p in 2 4 6 8 10 12; do
     nframes=$([ "$p" -eq 2 ] && echo 64 || echo 160)
-    brain=$([ "$p" -ge 10 ] && echo 0 || echo 1)
     LLVM_PROFILE_FILE="${PROF_DIR}/${base}_p${p}_cpu.profraw" \
       METALAV1_GPU=0 METALAV1_QOS=0 "${GEN_ENC}" -i "${clip}" -n "${nframes}" -b /dev/null --preset "${p}" --crf 30 --progress 0 --allow-mmap-file 0 >/dev/null 2>&1
     LLVM_PROFILE_FILE="${PROF_DIR}/${base}_p${p}_gpu.profraw" \
-      METALAV1_GPU=1 METALAV1_QOS=1 METALAV1_BRAIN=${brain} "${GEN_ENC}" -i "${clip}" -n "${nframes}" -b /dev/null --preset "${p}" --crf 30 --progress 0 --allow-mmap-file 0 >/dev/null 2>&1
+      METALAV1_GPU=1 METALAV1_QOS=1 "${GEN_ENC}" -i "${clip}" -n "${nframes}" -b /dev/null --preset "${p}" --crf 30 --progress 0 --allow-mmap-file 0 >/dev/null 2>&1
   done
 done
 

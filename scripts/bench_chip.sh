@@ -68,15 +68,16 @@ python3 scripts/ab_encoders.py --presets $PRESETS "${frames_arg[@]}" --runs "$RU
   --clips "${CLIPS[@]}" \
   --variant cpu="METALAV1_GPU=0 $ENC" \
   --variant hme_l0="METALAV1_ME_EXACT=1 METALAV1_HME_L1=0 $ENC" \
-  --variant hme_l1="METALAV1_ME_EXACT=1 $ENC" \
-  --variant hme_l1_async="METALAV1_ME_EXACT=1 METALAV1_HME_ASYNC=1 $ENC" | tee "$OUT/ab.txt"
+  --variant hme_l1="METALAV1_ME_EXACT=1 METALAV1_HME_L1=1 $ENC" \
+  --variant hme_l1_async="METALAV1_ME_EXACT=1 METALAV1_HME_L1=1 METALAV1_HME_ASYNC=1 $ENC" | tee "$OUT/ab.txt"
 
-# GPU stats for one encode per preset (hit rates, GPU ms/frame, level-1 readiness).
+# GPU stats for one encode per preset (hit rates, GPU ms/frame, level-1 readiness). Since Phase 11
+# the exact HME level-1 stage is opt-in (METALAV1_HME_L1=1), so each variant asks for it explicitly.
 for p in $PRESETS; do
-  for v in "" "METALAV1_HME_ASYNC=1"; do
+  for v in "" "METALAV1_HME_L1=1" "METALAV1_HME_L1=1 METALAV1_HME_ASYNC=1"; do
     env METALAV1_ME_EXACT=1 METALAV1_STATS=1 $v "$ENC" -i "${CLIPS[0]}" -b "$OUT/stats.ivf" --preset "$p" \
       --crf "$CRF" -n 120 --progress 0 --allow-mmap-file 0 2>&1 >/dev/null | grep -a 'exact HME' |
-      sed "s/^/P$p ${v:-sync}: /" >>"$OUT/stats.txt" || true
+      sed "s/^/P$p ${v:-L1-off sync}: /" >>"$OUT/stats.txt" || true
   done
 done
 

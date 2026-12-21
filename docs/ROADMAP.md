@@ -250,6 +250,13 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   current mini-GOP's own EOB can be used and no "previous mini-GOP" lag is needed. Verified on the host emulator by
   `tools/host_emu/verify_me_gate.sh` (8/10-bit, CRF/VBR, P8/P9/P10, mixed low/high mini-GOP clip, env overrides; gated
   P8 output deterministic and == `METALAV1_GPU=0`); `verify_emu.sh` exact-HME checks still pass.
+- 2026-12-21 (host only, `bash -n` checked): benchmark/verification scripts brought in line with the Phase 11
+  defaults. `scripts/build_pgo.sh` no longer forces `METALAV1_BRAIN=1` at P6/P8 (the brain is off by default at every
+  preset since Phase 11; the old training profile was collected on brain-on code that default encodes never run) —
+  the GPU arm now trains the shipped defaults. `scripts/bench_chip.sh`'s "+ L1" variants and stats explicitly set
+  `METALAV1_HME_L1=1` (level 1 is opt-in since Phase 11; previously they silently duplicated stage 1);
+  `scripts/run_frontier_p10.sh`'s `k_p6` variant does the same; `scripts/verify_exact_me.sh` also checks HME+L1
+  byte-identity. Not yet run on Apple Silicon.
 
 ### Known weak spots
 
@@ -273,8 +280,10 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
 
 ### Next steps, in order
 
-1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier.
-2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch).
+1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier. The script was fixed
+   (2026-12-21) to train the shipped defaults (stale `METALAV1_BRAIN=1` override removed); it still has to run on a Mac.
+2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch;
+   v4.3.1 already carries `CONFIG_SINGLE_THREAD_KERNEL` for `--lp 1`, the open question is default `lp 4` at P8–P12).
 3. **Skip approximate Metal ME on low-EOB mini-GOPs at P8–P9** — implemented 2026-12-21, host-emulator verified
    (`tools/host_emu/verify_me_gate.sh`); remaining: A/B on Apple Silicon (`scripts/ab_matrix.py`, `snow_mnt` P8 CRF 30–42
    plus the high-bitrate P8–P9 clips) to confirm the `snow_mnt` recovery and that submitting from the picture manager
