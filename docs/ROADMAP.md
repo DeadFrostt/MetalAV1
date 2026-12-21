@@ -228,7 +228,7 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   |---|---|---|---|
   | P≤5 | exact GPU HME L0 (L1 opt-in) | on | **identical** (verified vs stock v4.3.1) |
   | P6–P7 | CPU (zero Metal startup) | mini-GOP TPL EOB gate (`>= 2200`) | identical where gate stays out |
-  | P8–P9 | Metal ME lane, brain off | mini-GOP TPL EOB gate (`>= 750`) | differs (cuts `snow_mnt` P8 BD loss −74%) |
+  | P8–P9 | Metal ME lane only when inheritance is off (TPL-EOB-gated, 2026-12-21), CPU ME otherwise; brain off | mini-GOP TPL EOB gate (`>= 750`) | differs where the lane runs (cuts `snow_mnt` P8 BD loss −74%); CPU-ME mini-GOPs identical to stock |
   | P10–P13 | Metal ME lane, brain off | off | differs |
 
   `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and byte-identical output to stock SVT-AV1 v4.3.1 at every preset.
@@ -239,22 +239,49 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
 - Fastest measured: up to **484 fps** (CRF 30) / **618 fps** (CRF 42) at 1080p P12. **20x–50x at equal quality is physically
   unreachable on a base M4** (7.6, BENCHMARKS §9.3); even pure AV1 CABAC entropy coding has an ~8–10 cycle/symbol serial `rng`
   dependency floor (~700–900 fps ceiling across all cores on `park_joy` if every other stage were 0.00 ms).
+- 2026-12-21 (host emulator only — **not yet measured on Apple Silicon**): **approximate-ME TPL-EOB gate** (next step 3).
+  At P8–P9 the approximate Metal ME lane is now submitted from the picture manager, after
+  `svt_aom_metalav1_cdf_gate()`, and only for pictures whose CDF inheritance is off. Mini-GOPs where the gate keeps
+  inheritance on (low TPL EOB density: static/grainy, low-bitrate content such as `snow_mnt` CRF 30–42) run SVT's own CPU
+  ME and never reach the approximate-ME bridge, so no Metal device is created for them and their output is byte-identical
+  to CPU-only SVT-AV1. `METALAV1_ME_EOB_GATE=0` disables the gate; `METALAV1_ME_EXACT=0` (explicit approximate ME)
+  bypasses it; P10+ is not gated. Why the picture manager: lookahead's TPL EOB stamp is only final there — on the
+  picture-decision thread the current mini-GOP's `metalav1_mg_eob_x10000` is still 0 (verified in the emulator), so the
+  current mini-GOP's own EOB can be used and no "previous mini-GOP" lag is needed. Verified on the host emulator by
+  `tools/host_emu/verify_me_gate.sh` (8/10-bit, CRF/VBR, P8/P9/P10, mixed low/high mini-GOP clip, env overrides; gated
+  P8 output deterministic and == `METALAV1_GPU=0`); `verify_emu.sh` exact-HME checks still pass.
 
 ### Known weak spots
 
-1. `snow_mnt` P8 at CRF 30 runs at `0.93x` on the short 220-frame clip when the TPL EOB gate keeps CDF inheritance on while
-   Metal ME still initializes/runs; gating Metal ME submission on the prior mini-GOP's TPL EOB (or amortizing over longer clips)
-   would recover that 7%.
-2. 10-bit and 4K end-to-end validation of the new TPL EOB gate thresholds (`2200` / `750`) is still pending (the metric itself
-   is normalized per coefficient slot, unlike the old CRF-only `norm_me_dist` rule).
+1. `snow_mnt` P8 at CRF 30 measured `0.93x` on the short 220-frame clip when the TPL EOB gate kept CDF inheritance on while
+   Metal ME still initialized and ran. Addressed in code by the approximate-ME TPL-EOB gate above (host-emulator verified);
+   the ~7% recovery and the effect of moving high-EOB submission from picture-decision pre-submission to the picture manager
+   are **not yet measured on Apple Silicon**.
+2. 10-bit and 4K end-to-end validation of the TPL EOB gate thresholds (`2200` / `750`) is still pending. Emulator checks
+   (2026-12-21) show TPL EOB density is computed for 10-bit and VBR and the gate fires there, but the density is **not
+   resolution-invariant** even though the thresholds do follow the TPL dispenser block size (P6–P7: `dispenser_search_level`
+   0, 16x16 blocks, `2200`; P8+: level 1, 32x32 blocks, `750`; `synth_blk_size` is only the synthesizer block size and is
+   not the right discriminator). Same synthetic clips at P8 CRF 30: moving `testsrc2` + temporal noise (`alls=24`) gave
+   density ~4010 at 640x360, ~1006 at 1080p and ~998 at 4K, while `mandelbrot` gave ~880–1041 at 640x360 vs ~177–219 at
+   1080p (32 frames) and ~75–137 at 4K (8 frames; warm-up matters too). Part of the sub-480p gap is in the metric itself:
+   `pf_shape` is `N2_SHAPE` there vs `N4_SHAPE` at 720p+, so the slot denominator (`tx_pix_num >> pf_shape`) is 2x larger;
+   the rest is bits-per-pixel at the same CRF. 10-bit densities on the same synthetic clip were slightly lower than 8-bit
+   (`mandelbrot` 360p: ~644–906 vs ~880–1041), so an 8-bit-fitted threshold may keep inheritance on more often at 10-bit.
+   VBR gate decisions worked in the emulator. Needs Apple Silicon BD-rate runs at 10-bit, sub-480p and 4K before any
+   threshold is changed.
 3. PGO (`scripts/build_pgo.sh`) has not yet been re-trained on top of the Phase 11 kernels and defaults.
 
 ### Next steps, in order
 
 1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier.
 2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch).
-3. **Skip approximate Metal ME on low-EOB mini-GOPs at P8–P9** (use previous mini-GOP's TPL EOB to avoid GPU ME startup on static low-bitrate clips like `snow_mnt` CRF 30–42).
-4. **Validate TPL EOB gate on 10-bit, VBR, and 4K clips.**
+3. **Skip approximate Metal ME on low-EOB mini-GOPs at P8–P9** — implemented 2026-12-21, host-emulator verified
+   (`tools/host_emu/verify_me_gate.sh`); remaining: A/B on Apple Silicon (`scripts/ab_matrix.py`, `snow_mnt` P8 CRF 30–42
+   plus the high-bitrate P8–P9 clips) to confirm the `snow_mnt` recovery and that submitting from the picture manager
+   instead of picture-decision pre-submission keeps the high-EOB gains.
+4. **Validate TPL EOB gate on 10-bit, VBR, and 4K clips.** Emulator functional checks done 2026-12-21 (10-bit and VBR
+   gate decisions work; `verify_me_gate.sh` covers 8/10-bit and CRF/VBR); found the resolution dependence above. Still
+   needs Apple Silicon BD-rate runs, and a decision on whether `pf_shape`/bit-depth/resolution need separate thresholds.
 5. **Parked: GPU-resident encode pass (6.6).** Do not start it expecting a multiple; see the research below.
 
 ### External research (2026-12-08)

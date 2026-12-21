@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -121,6 +122,23 @@ std::unique_ptr<Executor> make_executor() {
 }  // namespace metalav1::hme
 
 // ---- Stubs: every other GPU bridge reports "unavailable" ----
+namespace {
+
+std::atomic<int>      g_emu_enc_mode{-1};
+std::atomic<uint64_t> g_approx_requests{0};
+std::atomic<uint64_t> g_approx_last_pic{0};
+
+// Mirrors SvtMetalMePipeline::configure(): the approximate lane runs at METALAV1_ME_EXACT=0, or by default
+// from enc_mode 8 up (the runtime refuses submissions when it is off; the stub only counts them).
+bool emu_approx_active() {
+    const char* g = std::getenv("METALAV1_GPU");
+    if (g && std::atoi(g) == 0) return false;
+    if (const char* x = std::getenv("METALAV1_ME_EXACT")) return std::atoi(x) == 0;
+    return g_emu_enc_mode.load() >= 8;
+}
+
+}  // namespace
+
 extern "C" {
 
 int metalav1_svt_is_enabled(void) {
@@ -128,6 +146,7 @@ int metalav1_svt_is_enabled(void) {
     return (g && std::atoi(g) == 0) ? 0 : 1;
 }
 void metalav1_svt_configure(int enc_mode) {
+    g_emu_enc_mode.store(enc_mode);
     metalav1_hme_configure(enc_mode);
 }
 int metalav1_svt_brain_level(void) {
@@ -142,7 +161,13 @@ int metalav1_svt_get_sb_brain(uint64_t, uint32_t, uint32_t, uint32_t, MetalAv1Sb
 uint32_t metalav1_svt_md_thread_boost(void) {
     return 0;
 }
-int metalav1_svt_submit_frame_me_async(const MetalAv1FrameMeRequest*) {
+int metalav1_svt_submit_frame_me_async(const MetalAv1FrameMeRequest* req) {
+    // No Metal here: the request is never executed, the encoder runs its CPU ME. Counting the requests that
+    // reach the runtime lets verify_me_gate.sh check which pictures the SVT-side gates let through.
+    if (emu_approx_active() && req) {
+        g_approx_requests.fetch_add(1, std::memory_order_relaxed);
+        g_approx_last_pic.store(req->picture_number, std::memory_order_relaxed);
+    }
     return 0;
 }
 int metalav1_svt_fetch_sb_me(uint64_t, uint32_t, uint32_t, const uint8_t[METALAV1_SVT_MAX_LISTS],
@@ -166,7 +191,15 @@ int metalav1_svt_get_sb_intra_part(uint64_t, uint32_t, uint32_t, uint32_t[METALA
     return 0;
 }
 void metalav1_svt_release_intra_part(uint64_t) {}
-void metalav1_svt_shutdown(void) {}
+void metalav1_svt_shutdown(void) {
+    const uint64_t n   = g_approx_requests.exchange(0, std::memory_order_relaxed);
+    const uint64_t pic = g_approx_last_pic.exchange(0, std::memory_order_relaxed);
+    const char*    s   = std::getenv("METALAV1_STATS");
+    if (s && std::atoi(s) != 0) {
+        std::fprintf(stderr, "[MetalAV1 emu] approximate ME requests=%llu (last picture=%llu)\n",
+                     (unsigned long long)n, (unsigned long long)pic);
+    }
+}
 
 int metalav1_cdef_exact_enabled(void) {
     return 0;

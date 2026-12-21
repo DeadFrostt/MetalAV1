@@ -984,10 +984,10 @@ index c891fe6..071ef47 100644
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
  static void build_intra_predictors_high(const MacroBlockD* xd,
 diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
-index 64e9f51..c16fce7 100644
+index 64e9f51..78595ea 100644
 --- a/Source/Lib/Codec/enc_mode_config.c
 +++ b/Source/Lib/Codec/enc_mode_config.c
-@@ -2046,6 +2046,136 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
+@@ -2046,6 +2046,165 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
  Input   : encoder mode and tune
  Output  : Multi-Processes signal(s)
  ******************************************************/
@@ -1119,12 +1119,41 @@ index 64e9f51..c16fce7 100644
 +    const uint64_t th  = (uint64_t)MAX(4000, 11000 + 750 * (crf - 24)) * (uint64_t)scale / 100;
 +    return pcs->norm_me_dist >= th ? 0 : 1;
 +}
++
++// Approximate-GPU-ME gate. The approximate Metal ME lane (P8+) only pays once entropy-context inheritance is off
++// (entropy coding off the reference chain, BENCHMARKS section 9). Where svt_aom_metalav1_cdf_gate() keeps
++// inheritance on -- low TPL EOB density mini-GOPs: static/grainy, low-bitrate content such as snow_mnt at
++// CRF 30-42 -- the encoder is CPU-bound on entropy coding and the GPU ME lane only adds Metal start-up and
++// contention (snow_mnt P8 measured 0.93x). Those pictures run SVT's own CPU ME instead, so they are byte-identical
++// to stock SVT-AV1. Must be called after svt_aom_metalav1_cdf_gate() set pcs->frame_end_cdf_update_mode (picture
++// manager, where lookahead's TPL EOB stamp is final). The decision is per picture but constant within a mini-GOP
++// (every picture carries the same TPL EOB density), so it is deterministic and independent of thread timing.
++// Returns 1 if the approximate GPU ME submission should be skipped for this picture.
++// METALAV1_ME_EOB_GATE=0 disables the gate. An explicit METALAV1_ME_EXACT=0 (approximate ME requested at every
++// preset) also bypasses it. P10+ is never gated: inheritance is off there and the lane measured a win even on
++// snow_mnt.
++int svt_aom_metalav1_me_eob_gate(const PictureParentControlSet* pcs) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("METALAV1_ME_EOB_GATE");
++        enabled       = e ? (atoi(e) != 0) : 1;
++    }
++    if (!enabled || (int)pcs->enc_mode < 8 || (int)pcs->enc_mode > 9) {
++        return 0;
++    }
++    const char* x = getenv("METALAV1_ME_EXACT");
++    if (x && atoi(x) == 0) {
++        return 0;
++    }
++    // Inheritance on for this picture => entropy coding is on the reference chain => CPU ME.
++    return pcs->frame_end_cdf_update_mode ? 1 : 0;
++}
 +#endif
 +
  void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureParentControlSet* pcs) {
      FrameHeader*          frm_hdr           = &pcs->frm_hdr;
      EncMode               enc_mode          = SVT_ENC_MODE(pcs->enc_mode);
-@@ -2220,7 +2350,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
+@@ -2220,7 +2379,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
      // Set frame end cdf update mode      Settings
      // 0                                     OFF
      // 1                                     ON
@@ -2384,7 +2413,7 @@ index b96c975..c539415 100644
      Av1RpsNode av1_ref_signal;
      bool       has_show_existing;
 diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
-index 19d6648..722864b 100644
+index 19d6648..e23e458 100644
 --- a/Source/Lib/Codec/pd_process.c
 +++ b/Source/Lib/Codec/pd_process.c
 @@ -33,6 +33,11 @@
@@ -2399,14 +2428,13 @@ index 19d6648..722864b 100644
  #include "aom_dsp_rtcd.h"
  
  #include "pic_operators.h"
-@@ -4257,6 +4262,149 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+@@ -4257,6 +4262,170 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
      return similar_brightness_refs;
  }
  
 +#ifdef METALAV1_ENABLE
-+// MetalAV1: build the exact SVT open-loop ME request (per-preset/QP search areas from
-+// svt_aom_sig_deriv_me, refs, HME planes) for one picture and submit it to the GPU asynchronously.
-+// The pipeline dedupes by picture number, so calling it more than once per picture is harmless.
++// MetalAV1: queue the exact GPU HME window searches of one picture (pre-HME / HME level 0, see
++// svt_hme_bridge.h) and the optional GPU intra partition analysis. Runs on the picture-decision thread.
 +static void metalav1_submit_pcs_me(SequenceControlSet* scs, PictureParentControlSet* pcs) {
 +    // Stage 3a: intra pictures get the GPU open-loop intra partition analysis instead of ME.
 +    if (pcs->slice_type == I_SLICE && scs->b64_size == 64 && metalav1_svt_intra_part_enabled() &&
@@ -2423,7 +2451,7 @@ index 19d6648..722864b 100644
 +    }
 +    if (metalav1_svt_is_enabled() && pcs->slice_type != I_SLICE &&
 +        !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
-+        !svt_aom_is_pic_skipped(pcs) && pcs->pa_ref_pic_wrapper != NULL) {
++        !svt_aom_is_pic_skipped(pcs) && pcs->pa_ref_pic_wrapper != NULL && metalav1_hme_exact_enabled()) {
 +        EbPaReferenceObject* pa_ref = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
 +        if (pa_ref && pa_ref->input_padded_pic && pa_ref->input_padded_pic->y_buffer) {
 +            // Query SVT-AV1's exact per-preset/QP ME & HME configuration instead of hardcoding!
@@ -2431,117 +2459,139 @@ index 19d6648..722864b 100644
 +            memset(&tmp_me_ctx, 0, sizeof(tmp_me_ctx));
 +            tmp_me_ctx.me_type = ME_OPEN_LOOP;
 +            svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
-+            if (metalav1_hme_exact_enabled()) {
-+                // Exact mode: SVT's own ME runs on the CPU; only its window searches come from the GPU.
-+                // METALAV1_HME_ASYNC=1 moves the enumeration off this (serial) thread.
-+                if (metalav1_hme_deferred_enabled()) {
-+                    metalav1_exact_hme_submit_deferred(pcs, &tmp_me_ctx);
-+                } else {
-+                    metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
-+                }
-+                return;
-+            }
-+
-+            MetalAv1FrameMeRequest mreq;
-+            memset(&mreq, 0, sizeof(mreq));
-+            mreq.picture_number = pcs->picture_number;
-+            mreq.aligned_width  = pcs->aligned_width;
-+            mreq.aligned_height = pcs->aligned_height;
-+            mreq.sbs_x          = (pcs->aligned_width + scs->b64_size - 1) / scs->b64_size;
-+            mreq.sbs_y          = (pcs->aligned_height + scs->b64_size - 1) / scs->b64_size;
-+            mreq.sub_sad        = (tmp_me_ctx.me_search_method == SUB_SAD_SEARCH) ? 1 : 0;
-+            mreq.enable_hme_l0  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level0_flag;
-+            mreq.enable_hme_l1  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level1_flag;
-+            mreq.is_ref         = pcs->is_ref ? 1 : 0;
-+        mreq.enc_mode       = (uint8_t)scs->static_config.enc_mode;
-+            if (tmp_me_ctx.me_hme_prune_ctrls.enable_me_hme_ref_pruning &&
-+                tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th != (uint16_t)~0) {
-+                mreq.hme_prune_pct = tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th;
-+            }
-+
-+            EbPictureBufferDesc* sf = pa_ref->input_padded_pic;
-+            mreq.src_full = (MetalAv1PlaneDesc){sf->y_buffer, sf->width, sf->height, sf->y_stride, sf->border};
-+            if (pa_ref->quarter_downsampled_picture_ptr) {
-+                EbPictureBufferDesc* sq = pa_ref->quarter_downsampled_picture_ptr;
-+                mreq.src_quarter = (MetalAv1PlaneDesc){sq->y_buffer, sq->width, sq->height, sq->y_stride, sq->border};
-+            }
-+            if (pa_ref->sixteenth_downsampled_picture_ptr) {
-+                EbPictureBufferDesc* ss = pa_ref->sixteenth_downsampled_picture_ptr;
-+                mreq.src_sixteenth = (MetalAv1PlaneDesc){ss->y_buffer, ss->width, ss->height, ss->y_stride, ss->border};
-+            }
-+
-+            const int32_t sa_min_w   = MAX(8, (int32_t)tmp_me_ctx.me_sa.sa_min.width);
-+            const int32_t sa_min_h   = MAX(3, (int32_t)tmp_me_ctx.me_sa.sa_min.height);
-+            const int32_t sa_max_w   = MAX(sa_min_w, (int32_t)tmp_me_ctx.me_sa.sa_max.width);
-+            const int32_t sa_max_h   = MAX(sa_min_h, (int32_t)tmp_me_ctx.me_sa.sa_max.height);
-+            const int32_t hme0_min_w = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.width);
-+            const int32_t hme0_min_h = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.height);
-+            const int32_t hme0_max_w = MAX(hme0_min_w, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.width);
-+            const int32_t hme0_max_h = MAX(hme0_min_h, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.height);
-+            int32_t       hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
-+            int32_t       hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
-+            static int    me_qual    = -1;
-+            if (me_qual < 0) {
-+                const char* mq = getenv("METALAV1_ME_QUALITY");
-+                me_qual        = mq ? atoi(mq) : 0;
-+            }
-+            if (me_qual >= 2) {
-+                mreq.sub_sad = 0;
-+            }
-+            if (me_qual >= 1) {
-+                hme1_rx = MAX(hme1_rx, 6);
-+                hme1_ry = MAX(hme1_ry, 3);
-+            }
-+
-+            const uint8_t ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
-+            bool refs_ok = true;
-+            for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST && refs_ok; ++li) {
-+                for (uint8_t ri = 0; ri < ref_counts[li]; ++ri) {
-+                    if (mreq.num_refs >= METALAV1_SVT_MAX_TOTAL_REFS || !pcs->ref_pa_pic_ptr_array[li][ri]) {
-+                        refs_ok = false;
-+                        break;
-+                    }
-+                    EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
-+                    if (!robj || !robj->input_padded_pic || !robj->input_padded_pic->y_buffer) {
-+                        refs_ok = false;
-+                        break;
-+                    }
-+                    MetalAv1RefDesc* rd = &mreq.refs[mreq.num_refs++];
-+                    rd->picture_number  = robj->picture_number;
-+                    rd->list_index      = li;
-+                    rd->ref_index       = ri;
-+                    EbPictureBufferDesc* rf = robj->input_padded_pic;
-+                    rd->full = (MetalAv1PlaneDesc){rf->y_buffer, rf->width, rf->height, rf->y_stride, rf->border};
-+                    if (robj->quarter_downsampled_picture_ptr) {
-+                        EbPictureBufferDesc* rq = robj->quarter_downsampled_picture_ptr;
-+                        rd->quarter = (MetalAv1PlaneDesc){rq->y_buffer, rq->width, rq->height, rq->y_stride, rq->border};
-+                    }
-+                    if (robj->sixteenth_downsampled_picture_ptr) {
-+                        EbPictureBufferDesc* rs = robj->sixteenth_downsampled_picture_ptr;
-+                        rd->sixteenth = (MetalAv1PlaneDesc){rs->y_buffer, rs->width, rs->height, rs->y_stride, rs->border};
-+                    }
-+                    int64_t raw_dist = (int64_t)pcs->picture_number - (int64_t)robj->picture_number;
-+                    uint16_t abs_d   = (uint16_t)(raw_dist < 0 ? -raw_dist : raw_dist);
-+                    uint16_t dist    = svt_aom_get_scaled_picture_distance(abs_d);
-+                    if (dist < 1) dist = 1;
-+                    // Exact SVT total search area -> half-width radius, capped for GPU SRAM occupancy
-+                    int32_t sw_tot = MIN(sa_min_w * (int32_t)dist, sa_max_w);
-+                    int32_t sh_tot = MIN(sa_min_h * (int32_t)dist, sa_max_h);
-+                    rd->me_rx      = MIN(MAX(me_qual >= 1 ? 8 : 4, sw_tot >> 1), 16);
-+                    rd->me_ry      = MIN(MAX(me_qual >= 1 ? 4 : 2, sh_tot >> 1), 12);
-+                    // HME L0 total search area across 2x2 regions -> single wide GPU L0 radius (capped at +-32 = +-128 full-pel!)
-+                    int32_t h0_w   = MIN(hme0_min_w * (int32_t)dist * 2, hme0_max_w);
-+                    int32_t h0_h   = MIN(hme0_min_h * (int32_t)dist * 2, hme0_max_h);
-+                    rd->hme_l0_rx  = MIN(MAX(8, h0_w >> 1), 32);
-+                    rd->hme_l0_ry  = MIN(MAX(6, h0_h >> 1), 24);
-+                    rd->hme_l1_rx  = hme1_rx;
-+                    rd->hme_l1_ry  = hme1_ry;
-+                }
-+            }
-+            if (refs_ok && mreq.num_refs > 0) {
-+                metalav1_svt_submit_frame_me_async(&mreq);
++            // Exact mode: SVT's own ME runs on the CPU; only its window searches come from the GPU.
++            // METALAV1_HME_ASYNC=1 moves the enumeration off this (serial) thread.
++            if (metalav1_hme_deferred_enabled()) {
++                metalav1_exact_hme_submit_deferred(pcs, &tmp_me_ctx);
++            } else {
++                metalav1_exact_hme_submit(pcs, &tmp_me_ctx);
 +            }
 +        }
++    }
++}
++
++// Approximate GPU ME lane (P8+ by default, or METALAV1_ME_EXACT=0): build SVT's per-preset/QP search areas
++// and the HME planes (svt_aom_sig_deriv_me) for one picture and submit them to the GPU asynchronously.
++// Called from the picture manager rather than the picture-decision thread: the lane only pays once
++// entropy-context inheritance is off, and whether it is off for this picture is decided there from the
++// mini-GOP's TPL EOB density, which lookahead stamps only after picture decision has already run (see
++// svt_aom_metalav1_me_eob_gate() in enc_mode_config.c). The pipeline dedupes by picture number, so calling
++// it more than once per picture is harmless.
++void metalav1_submit_pcs_me_approx(SequenceControlSet* scs, PictureParentControlSet* pcs) {
++    if (metalav1_hme_exact_enabled()) {
++        return;  // exact GPU HME lane owns the picture's ME (submitted from metalav1_submit_pcs_me)
++    }
++    if (!metalav1_svt_is_enabled() || pcs->slice_type == I_SLICE || pcs->frame_superres_enabled ||
++        pcs->frame_resize_enabled || svt_aom_is_pic_skipped(pcs) || pcs->pa_ref_pic_wrapper == NULL) {
++        return;
++    }
++    EbPaReferenceObject* pa_ref = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
++    if (!pa_ref || !pa_ref->input_padded_pic || !pa_ref->input_padded_pic->y_buffer) {
++        return;
++    }
++    MeContext tmp_me_ctx;
++    memset(&tmp_me_ctx, 0, sizeof(tmp_me_ctx));
++    tmp_me_ctx.me_type = ME_OPEN_LOOP;
++    svt_aom_sig_deriv_me(scs, pcs, &tmp_me_ctx);
++
++    MetalAv1FrameMeRequest mreq;
++    memset(&mreq, 0, sizeof(mreq));
++    mreq.picture_number = pcs->picture_number;
++    mreq.aligned_width  = pcs->aligned_width;
++    mreq.aligned_height = pcs->aligned_height;
++    mreq.sbs_x          = (pcs->aligned_width + scs->b64_size - 1) / scs->b64_size;
++    mreq.sbs_y          = (pcs->aligned_height + scs->b64_size - 1) / scs->b64_size;
++    mreq.sub_sad        = (tmp_me_ctx.me_search_method == SUB_SAD_SEARCH) ? 1 : 0;
++    mreq.enable_hme_l0  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level0_flag;
++    mreq.enable_hme_l1  = tmp_me_ctx.enable_hme_flag && tmp_me_ctx.enable_hme_level1_flag;
++    mreq.is_ref         = pcs->is_ref ? 1 : 0;
++    mreq.enc_mode       = (uint8_t)scs->static_config.enc_mode;
++    if (tmp_me_ctx.me_hme_prune_ctrls.enable_me_hme_ref_pruning &&
++        tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th != (uint16_t)~0) {
++        mreq.hme_prune_pct = tmp_me_ctx.me_hme_prune_ctrls.prune_ref_if_hme_sad_dev_bigger_than_th;
++    }
++
++    EbPictureBufferDesc* sf = pa_ref->input_padded_pic;
++    mreq.src_full = (MetalAv1PlaneDesc){sf->y_buffer, sf->width, sf->height, sf->y_stride, sf->border};
++    if (pa_ref->quarter_downsampled_picture_ptr) {
++        EbPictureBufferDesc* sq = pa_ref->quarter_downsampled_picture_ptr;
++        mreq.src_quarter = (MetalAv1PlaneDesc){sq->y_buffer, sq->width, sq->height, sq->y_stride, sq->border};
++    }
++    if (pa_ref->sixteenth_downsampled_picture_ptr) {
++        EbPictureBufferDesc* ss = pa_ref->sixteenth_downsampled_picture_ptr;
++        mreq.src_sixteenth = (MetalAv1PlaneDesc){ss->y_buffer, ss->width, ss->height, ss->y_stride, ss->border};
++    }
++
++    const int32_t sa_min_w   = MAX(8, (int32_t)tmp_me_ctx.me_sa.sa_min.width);
++    const int32_t sa_min_h   = MAX(3, (int32_t)tmp_me_ctx.me_sa.sa_min.height);
++    const int32_t sa_max_w   = MAX(sa_min_w, (int32_t)tmp_me_ctx.me_sa.sa_max.width);
++    const int32_t sa_max_h   = MAX(sa_min_h, (int32_t)tmp_me_ctx.me_sa.sa_max.height);
++    const int32_t hme0_min_w = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.width);
++    const int32_t hme0_min_h = MAX(8, (int32_t)tmp_me_ctx.hme_l0_sa.sa_min.height);
++    const int32_t hme0_max_w = MAX(hme0_min_w, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.width);
++    const int32_t hme0_max_h = MAX(hme0_min_h, (int32_t)tmp_me_ctx.hme_l0_sa.sa_max.height);
++    int32_t       hme1_rx    = MAX(2, (int32_t)(tmp_me_ctx.hme_l1_sa.width >> 1));
++    int32_t       hme1_ry    = MAX(1, (int32_t)(tmp_me_ctx.hme_l1_sa.height >> 1));
++    static int    me_qual    = -1;
++    if (me_qual < 0) {
++        const char* mq = getenv("METALAV1_ME_QUALITY");
++        me_qual        = mq ? atoi(mq) : 0;
++    }
++    if (me_qual >= 2) {
++        mreq.sub_sad = 0;
++    }
++    if (me_qual >= 1) {
++        hme1_rx = MAX(hme1_rx, 6);
++        hme1_ry = MAX(hme1_ry, 3);
++    }
++
++    const uint8_t ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};
++    bool refs_ok = true;
++    for (uint8_t li = 0; li < MAX_NUM_OF_REF_PIC_LIST && refs_ok; ++li) {
++        for (uint8_t ri = 0; ri < ref_counts[li]; ++ri) {
++            if (mreq.num_refs >= METALAV1_SVT_MAX_TOTAL_REFS || !pcs->ref_pa_pic_ptr_array[li][ri]) {
++                refs_ok = false;
++                break;
++            }
++            EbPaReferenceObject* robj = (EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
++            if (!robj || !robj->input_padded_pic || !robj->input_padded_pic->y_buffer) {
++                refs_ok = false;
++                break;
++            }
++            MetalAv1RefDesc* rd = &mreq.refs[mreq.num_refs++];
++            rd->picture_number  = robj->picture_number;
++            rd->list_index      = li;
++            rd->ref_index       = ri;
++            EbPictureBufferDesc* rf = robj->input_padded_pic;
++            rd->full = (MetalAv1PlaneDesc){rf->y_buffer, rf->width, rf->height, rf->y_stride, rf->border};
++            if (robj->quarter_downsampled_picture_ptr) {
++                EbPictureBufferDesc* rq = robj->quarter_downsampled_picture_ptr;
++                rd->quarter = (MetalAv1PlaneDesc){rq->y_buffer, rq->width, rq->height, rq->y_stride, rq->border};
++            }
++            if (robj->sixteenth_downsampled_picture_ptr) {
++                EbPictureBufferDesc* rs = robj->sixteenth_downsampled_picture_ptr;
++                rd->sixteenth = (MetalAv1PlaneDesc){rs->y_buffer, rs->width, rs->height, rs->y_stride, rs->border};
++            }
++            int64_t raw_dist = (int64_t)pcs->picture_number - (int64_t)robj->picture_number;
++            uint16_t abs_d   = (uint16_t)(raw_dist < 0 ? -raw_dist : raw_dist);
++            uint16_t dist    = svt_aom_get_scaled_picture_distance(abs_d);
++            if (dist < 1) dist = 1;
++            // Exact SVT total search area -> half-width radius, capped for GPU SRAM occupancy
++            int32_t sw_tot = MIN(sa_min_w * (int32_t)dist, sa_max_w);
++            int32_t sh_tot = MIN(sa_min_h * (int32_t)dist, sa_max_h);
++            rd->me_rx      = MIN(MAX(me_qual >= 1 ? 8 : 4, sw_tot >> 1), 16);
++            rd->me_ry      = MIN(MAX(me_qual >= 1 ? 4 : 2, sh_tot >> 1), 12);
++            // HME L0 total search area across 2x2 regions -> single wide GPU L0 radius (capped at +-32 = +-128 full-pel!)
++            int32_t h0_w   = MIN(hme0_min_w * (int32_t)dist * 2, hme0_max_w);
++            int32_t h0_h   = MIN(hme0_min_h * (int32_t)dist * 2, hme0_max_h);
++            rd->hme_l0_rx  = MIN(MAX(8, h0_w >> 1), 32);
++            rd->hme_l0_ry  = MIN(MAX(6, h0_h >> 1), 24);
++            rd->hme_l1_rx  = hme1_rx;
++            rd->hme_l1_ry  = hme1_ry;
++        }
++    }
++    if (refs_ok && mreq.num_refs > 0) {
++        metalav1_svt_submit_frame_me_async(&mreq);
 +    }
 +}
 +#endif
@@ -2549,7 +2599,7 @@ index 19d6648..722864b 100644
  static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
      EbObjectWrapper* me_wrapper;
      EbObjectWrapper* out_results_wrapper;
-@@ -4356,6 +4504,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+@@ -4356,6 +4525,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
      // Snapshot the count, pcs can get reset at the last iteration
      const uint32_t me_segments_total_count = pcs->me_segments_total_count;
  
@@ -2560,7 +2610,7 @@ index 19d6648..722864b 100644
      for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
          // Get Empty Results Object
          svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
-@@ -5148,6 +5300,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+@@ -5148,6 +5321,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
          }
      }
  
@@ -2589,10 +2639,10 @@ index 19d6648..722864b 100644
          pcs = ctx->mg_pictures_array[pic_i];
          if (svt_aom_is_delayed_intra(pcs)) {
 diff --git a/Source/Lib/Codec/pic_manager_process.c b/Source/Lib/Codec/pic_manager_process.c
-index 8762741..7eeee29 100644
+index 8762741..7dafced 100644
 --- a/Source/Lib/Codec/pic_manager_process.c
 +++ b/Source/Lib/Codec/pic_manager_process.c
-@@ -17,6 +17,11 @@
+@@ -17,6 +17,14 @@
  #include "pcs.h"
  #include "sequence_control_set.h"
  #include "pic_manager_process.h"
@@ -2600,11 +2650,14 @@ index 8762741..7eeee29 100644
 +#include "metalav1/svt_pipe_trace.h"
 +// enc_mode_config.c (its header has no include guard, so the prototype is repeated here)
 +uint8_t svt_aom_metalav1_cdf_gate(PictureParentControlSet* pcs, bool* retain_ref);
++int     svt_aom_metalav1_me_eob_gate(const PictureParentControlSet* pcs);
++// pd_process.c: approximate GPU ME lane (submitted here, after the gate below)
++void metalav1_submit_pcs_me_approx(SequenceControlSet* scs, PictureParentControlSet* pcs);
 +#endif
  #include "reference_object.h"
  #include "pic_demux_results.h"
  #include "pic_manager_queue.h"
-@@ -429,6 +434,12 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -429,6 +437,18 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              }
          }
  
@@ -2613,11 +2666,17 @@ index 8762741..7eeee29 100644
 +        // has read frame_end_cdf_update_mode yet.
 +        bool mav1_retain_ref           = false;
 +        pcs->frame_end_cdf_update_mode = svt_aom_metalav1_cdf_gate(pcs, &mav1_retain_ref);
++        // Approximate GPU ME lane: submitted here rather than on the picture-decision thread because the gate
++        // needs the mini-GOP's TPL EOB density (final only after lookahead) and the inheritance decision above.
++        // Skipped pictures simply run SVT's own CPU ME.
++        if (!svt_aom_metalav1_me_eob_gate(pcs)) {
++            metalav1_submit_pcs_me_approx(scs, pcs);
++        }
 +#endif
          // Overlay pics should be NREF
          if (pcs->is_ref) {
              svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
-@@ -454,7 +465,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -454,7 +474,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              ref_entry->decode_order                  = pcs->decode_order;
              ref_entry->refresh_frame_mask            = pcs->av1_ref_signal.refresh_frame_mask;
              ref_entry->dec_order_of_last_ref         = UINT64_MAX;
@@ -2629,7 +2688,7 @@ index 8762741..7eeee29 100644
  
              CHECK_REPORT_ERROR(
                  (pcs->pred_struct_ptr->pred_struct_entry_count * REF_LIST_MAX_DEPTH < MAX_ELAPSED_IDR_COUNT),
-@@ -905,6 +920,17 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -905,6 +929,17 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          RateControlTasks* rc_tasks = (RateControlTasks*)out_results_wrapper->object_ptr;
          rc_tasks->pcs_wrapper      = child_pcs->c_pcs_wrapper_ptr;
          rc_tasks->task_type        = RC_INPUT;
