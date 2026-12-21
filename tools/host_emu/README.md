@@ -46,3 +46,8 @@ On x86 the build uses SVT's C kernels only (`METALAV1_EMU_C_ONLY=ON`, no NASM ne
 tie-breaking is the C reference's, which the GPU kernel and SVT's NEON kernels also follow.
 Synthetic clips are enough to exercise the logic, e.g.
 `ffmpeg -f lavfi -i "testsrc2=size=640x360:rate=30,format=yuv420p" -frames:v 24 clip.y4m`.
+
+`verify_cdf_wait.sh <build> clip.y4m ...` checks the Phase 12 scheduling changes: bit-exact against upstream's waiting
+rules, and inheriting from an older reference is deterministic and decodes to the encoder's reconstruction. For timing
+or BD-rate on x86, configure with `-DMETALAV1_EMU_C_ONLY=OFF` (needs NASM) and pass `--lp 4` to match an M4: hosts with
+more cores default to a higher level with many more pictures in flight.

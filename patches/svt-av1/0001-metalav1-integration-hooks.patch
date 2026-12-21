@@ -522,7 +522,7 @@ index 43199ee..c16a37c 100644
              pcs->ppcs->avg_qp = ((pcs->ppcs->tot_qindex / pcs->ppcs->valid_qindex_area) + 2) >> 2;
          }
 diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
-index f367dff..6d95942 100644
+index f367dff..75e5ada 100644
 --- a/Source/Lib/Codec/enc_dec_process.c
 +++ b/Source/Lib/Codec/enc_dec_process.c
 @@ -32,6 +32,11 @@
@@ -537,7 +537,31 @@ index f367dff..6d95942 100644
  
  static void copy_mv_rate(PictureControlSet* pcs, MdRateEstimationContext* dst_rate) {
      FrameHeader*                   frm_hdr  = &pcs->ppcs->frm_hdr;
-@@ -259,6 +264,20 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -202,6 +207,23 @@ static void reset_enc_dec(EncDecContext* ed_ctx, PictureControlSet* pcs, Sequenc
+     return;
+ }
+ 
++#ifdef METALAV1_ENABLE
++// Mode decision threads are shared by all pictures in flight, and upstream hands out the waiting segment rows in
++// arrival order. A picture that becomes ready early (e.g. of the next mini-GOP) then takes threads from the pictures
++// the reference chain is waiting for. Serve in decode order instead, with pictures nobody references moved back by
++// METALAV1_MD_PRIO_LEAF positions (bounded, so they cannot starve). Changes only the order of independent work, never
++// the bitstream. METALAV1_MD_PRIO=0 restores arrival order.
++uint64_t svt_aom_metalav1_md_sched_key(const EbObjectWrapper* pcs_wrapper) {
++    static int leaf_offset = -1;
++    if (leaf_offset < 0) {
++        const char* e = getenv("METALAV1_MD_PRIO_LEAF");
++        leaf_offset   = e ? MAX(0, atoi(e)) : 8;
++    }
++    const PictureParentControlSet* ppcs = ((const PictureControlSet*)pcs_wrapper->object_ptr)->ppcs;
++    return ppcs->decode_order + (ppcs->is_ref ? 0 : (uint64_t)leaf_offset);
++}
++#endif
++
+ /******************************************************
+  * Update MD Segments
+  *
+@@ -259,6 +281,20 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
          // The entire picture is provided by the MDC process, so
          // no logic is necessary to clear input dependencies.
          // Reset enc_dec segments
@@ -558,7 +582,7 @@ index f367dff..6d95942 100644
          for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
              segmentPtr->row_array[row_index].current_seg_index = segmentPtr->row_array[row_index].starting_seg_index;
          }
-@@ -268,14 +287,22 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -268,14 +304,22 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
          taskPtr->input_type = ENCDEC_TASKS_CONTINUE;
          ++segmentPtr->row_array[0].current_seg_index;
          continue_processing_flag = true;
@@ -581,7 +605,7 @@ index f367dff..6d95942 100644
          break;
  
      case ENCDEC_TASKS_CONTINUE:
-@@ -288,6 +315,15 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -288,6 +332,15 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
  
          // Right Neighbor
          if (segment_index < segmentPtr->row_array[row_segment_index].ending_seg_index) {
@@ -597,7 +621,7 @@ index f367dff..6d95942 100644
              svt_block_on_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
  
              --segmentPtr->dep_map.dependency_map[right_segment_index];
-@@ -300,11 +336,24 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -300,11 +353,24 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
              }
  
              svt_release_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
@@ -622,7 +646,7 @@ index f367dff..6d95942 100644
              svt_block_on_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
  
              --segmentPtr->dep_map.dependency_map[bottom_left_segment_index];
-@@ -319,6 +368,7 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -319,6 +385,7 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
                  }
              }
              svt_release_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
@@ -630,7 +654,17 @@ index f367dff..6d95942 100644
          }
  
          if (feedback_row_index > 0) {
-@@ -1964,6 +2014,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
+@@ -329,6 +396,9 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+             feedback_task->enc_dec_segment_row = feedback_row_index;
+             feedback_task->pcs_wrapper         = taskPtr->pcs_wrapper;
+             feedback_task->tile_group_index    = taskPtr->tile_group_index;
++#ifdef METALAV1_ENABLE
++            wrapper_ptr->sched_key = svt_aom_metalav1_md_sched_key(taskPtr->pcs_wrapper);
++#endif
+             svt_post_full_object(wrapper_ptr);
+         }
+ 
+@@ -1964,6 +2034,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
      }
  }
  
@@ -759,7 +793,7 @@ index f367dff..6d95942 100644
  static void perform_pred_depth_refinement(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
                                            MdScan* mds, const int mi_row, const int mi_col) {
      // Get max/min PD0 selected block sizes
-@@ -2736,6 +2908,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2736,6 +2928,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
      ed_ctx->tile_group_index = enc_dec_tasks->tile_group_index;
      ed_ctx->coded_sb_count   = 0;
      segments_ptr             = pcs->enc_dec_segment_ctrl[ed_ctx->tile_group_index];
@@ -771,7 +805,17 @@ index f367dff..6d95942 100644
      // SB Constants
      uint8_t  sb_size                = (uint8_t)scs->sb_size;
      uint8_t  sb_size_log2           = (uint8_t)svt_log2f(sb_size);
-@@ -2809,6 +2986,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2780,6 +2977,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+                 enc_dec_re_encode_tasks_ptr->tile_group_index = tile_group_idx;
+ 
+                 // Post the Full Results Object
++#ifdef METALAV1_ENABLE
++                enc_dec_re_encode_tasks_wrapper->sched_key = svt_aom_metalav1_md_sched_key(enc_dec_tasks->pcs_wrapper);
++#endif
+                 svt_post_full_object(enc_dec_re_encode_tasks_wrapper);
+             }
+ 
+@@ -2809,6 +3009,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
  #endif
              }
          }
@@ -783,7 +827,7 @@ index f367dff..6d95942 100644
          // Segment-loop
          while (assign_enc_dec_segments(
                     segments_ptr, &segment_index, enc_dec_tasks, ed_ctx->enc_dec_feedback_fifo_ptr) == true) {
-@@ -2938,6 +3120,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2938,6 +3143,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      ed_ctx->md_ctx->is_subres_safe = (uint8_t)~0;
                      // Signal initialized here; if needed, will be set in md_encode_block before MDS3
                      md_ctx->need_hbd_comp_mds3 = 0;
@@ -837,7 +881,7 @@ index f367dff..6d95942 100644
                      bool skip_pd_pass_0 = (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_64x64 &&
                                             (scs->super_block_size == 64 || ed_ctx->md_ctx->max_block_size == 64)) ||
                          (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_32x32 &&
-@@ -3002,6 +3231,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3002,6 +3254,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                          if (md_ctx->pd0_ctrls.pd0_level < PD0_LVL_6) {
                              lpd1_detector_post_pd0(pcs, md_ctx, md_ctx->pc_tree);
                          }
@@ -853,7 +897,7 @@ index f367dff..6d95942 100644
                          // Force pred depth only for modes where that is not the default
                          if (md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1) {
                              ed_ctx->md_ctx->depth_refinement_ctrls.mode = PD0_DEPTH_PRED_PART_ONLY;
-@@ -3043,6 +3281,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3043,6 +3304,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      } else {
                          svt_aom_sig_deriv_enc_dec_default(pcs, ed_ctx->md_ctx);
                      }
@@ -941,7 +985,7 @@ index f367dff..6d95942 100644
                      // If there is only one depth and no NSQ search at PD1, then the partition structure
                      // is fixed.
                      md_ctx->fixed_partition = md_ctx->pred_depth_only && md_ctx->md_disallow_nsq_search;
-@@ -3175,6 +3494,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3175,6 +3517,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
          bool last_sb_flag = (pcs->sb_total_count == pcs->enc_dec_coded_sb_count);
          svt_release_mutex(pcs->intra_mutex);
  
@@ -951,7 +995,17 @@ index f367dff..6d95942 100644
          if (last_sb_flag) {
              bool do_recode = false;
              if (scs->enc_ctx->recode_loop != DISALLOW_RECODE) {
-@@ -3256,6 +3578,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3213,6 +3558,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+                     enc_dec_re_encode_tasks_ptr->tile_group_index = tile_group_idx;
+ 
+                     // Post the Full Results Object
++#ifdef METALAV1_ENABLE
++                    enc_dec_re_encode_tasks_wrapper->sched_key = svt_aom_metalav1_md_sched_key(enc_dec_tasks->pcs_wrapper);
++#endif
+                     svt_post_full_object(enc_dec_re_encode_tasks_wrapper);
+                 }
+ 
+@@ -3256,6 +3604,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                  svt_get_empty_object(ed_ctx->enc_dec_output_fifo_ptr, &enc_dec_results_wrapper);
                  enc_dec_results              = (EncDecResults*)enc_dec_results_wrapper->object_ptr;
                  enc_dec_results->pcs_wrapper = enc_dec_tasks->pcs_wrapper;
@@ -961,6 +1015,22 @@ index f367dff..6d95942 100644
  
                  // Post EncDec Results
                  svt_post_full_object(enc_dec_results_wrapper);
+diff --git a/Source/Lib/Codec/enc_dec_tasks.h b/Source/Lib/Codec/enc_dec_tasks.h
+index 84178e0..c402aa9 100644
+--- a/Source/Lib/Codec/enc_dec_tasks.h
++++ b/Source/Lib/Codec/enc_dec_tasks.h
+@@ -38,6 +38,11 @@ typedef struct EncDecTasksInitData {
+     unsigned enc_dec_segment_row_count;
+ } EncDecTasksInitData;
+ 
++#ifdef METALAV1_ENABLE
++// Scheduling key of a picture's mode decision tasks (lower runs first), see enc_dec_process.c.
++uint64_t svt_aom_metalav1_md_sched_key(const EbObjectWrapper* pcs_wrapper);
++#endif
++
+ /**************************************
+      * Extern Function Declarations
+      **************************************/
 diff --git a/Source/Lib/Codec/enc_intra_prediction.c b/Source/Lib/Codec/enc_intra_prediction.c
 index c891fe6..071ef47 100644
 --- a/Source/Lib/Codec/enc_intra_prediction.c
@@ -1077,10 +1147,10 @@ index c891fe6..071ef47 100644
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
  static void build_intra_predictors_high(const MacroBlockD* xd,
 diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
-index 64e9f51..78595ea 100644
+index 64e9f51..ba880f0 100644
 --- a/Source/Lib/Codec/enc_mode_config.c
 +++ b/Source/Lib/Codec/enc_mode_config.c
-@@ -2046,6 +2046,165 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
+@@ -2046,6 +2046,187 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
  Input   : encoder mode and tune
  Output  : Multi-Processes signal(s)
  ******************************************************/
@@ -1213,6 +1283,28 @@ index 64e9f51..78595ea 100644
 +    return pcs->norm_me_dist >= th ? 0 : 1;
 +}
 +
++// How many of its most recently decoded references an inheriting picture skips when it picks the one whose CDFs it
++// starts from (metalav1_primary_ref(), pic_manager_process.c). 0 = upstream's choice, bit-exact. 1 takes the entropy
++// coding of the newest reference off the reference chain and still inherits: -0.0% BD-rate at P6, +0.2% at P8
++// (docs/BENCHMARKS.md section 12). Default: 1 for the pictures the gate above keeps inheriting (P6-P9 with the
++// MetalAV1 pipeline on), 0 wherever output is promised to match upstream. METALAV1_CDF_LAG=N forces it.
++int svt_aom_metalav1_cdf_lag(const PictureParentControlSet* pcs) {
++    static int forced = -2;
++    if (forced == -2) {
++        const char* e = getenv("METALAV1_CDF_LAG");
++        forced        = e ? MAX(0, atoi(e)) : -1;
++    }
++    if (forced >= 0) {
++        return forced;
++    }
++    // Nothing to gain where pictures wait for all packetization anyway (VBR / CBR) or are coded one by one (low delay).
++    if (pcs->scs->static_config.rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF ||
++        pcs->scs->static_config.pred_structure != RANDOM_ACCESS) {
++        return 0;
++    }
++    return metalav1_cdf_inherit_policy(pcs->enc_mode) == 2 ? 1 : 0;
++}
++
 +// Approximate-GPU-ME gate. The approximate Metal ME lane (P8+) only pays once entropy-context inheritance is off
 +// (entropy coding off the reference chain, BENCHMARKS section 9). Where svt_aom_metalav1_cdf_gate() keeps
 +// inheritance on -- low TPL EOB density mini-GOPs: static/grainy, low-bitrate content such as snow_mnt at
@@ -1246,7 +1338,7 @@ index 64e9f51..78595ea 100644
  void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureParentControlSet* pcs) {
      FrameHeader*          frm_hdr           = &pcs->frm_hdr;
      EncMode               enc_mode          = SVT_ENC_MODE(pcs->enc_mode);
-@@ -2220,7 +2379,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
+@@ -2220,7 +2401,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
      // Set frame end cdf update mode      Settings
      // 0                                     OFF
      // 1                                     ON
@@ -1519,6 +1611,20 @@ index af34d10..302dbbc 100644
      }
  }
  
+diff --git a/Source/Lib/Codec/md_config_process.c b/Source/Lib/Codec/md_config_process.c
+index c7457c2..f30e4c3 100644
+--- a/Source/Lib/Codec/md_config_process.c
++++ b/Source/Lib/Codec/md_config_process.c
+@@ -1086,6 +1086,9 @@ EbErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
+         enc_dec_tasks->tile_group_index = tile_group_idx;
+ 
+         // Post the Full Results Object
++#ifdef METALAV1_ENABLE
++        enc_dec_tasks_wrapper->sched_key = svt_aom_metalav1_md_sched_key(enc_dec_tasks->pcs_wrapper);
++#endif
+         svt_post_full_object(enc_dec_tasks_wrapper);
+ 
+         if (rc_results->superres_recode) {
 diff --git a/Source/Lib/Codec/me_process.c b/Source/Lib/Codec/me_process.c
 index 1d4d2d0..9b1ca01 100644
 --- a/Source/Lib/Codec/me_process.c
@@ -2820,10 +2926,10 @@ index 19d6648..e23e458 100644
          pcs = ctx->mg_pictures_array[pic_i];
          if (svt_aom_is_delayed_intra(pcs)) {
 diff --git a/Source/Lib/Codec/pic_manager_process.c b/Source/Lib/Codec/pic_manager_process.c
-index 8762741..7dafced 100644
+index 8762741..f6cede8 100644
 --- a/Source/Lib/Codec/pic_manager_process.c
 +++ b/Source/Lib/Codec/pic_manager_process.c
-@@ -17,6 +17,14 @@
+@@ -17,6 +17,15 @@
  #include "pcs.h"
  #include "sequence_control_set.h"
  #include "pic_manager_process.h"
@@ -2831,6 +2937,7 @@ index 8762741..7dafced 100644
 +#include "metalav1/svt_pipe_trace.h"
 +// enc_mode_config.c (its header has no include guard, so the prototype is repeated here)
 +uint8_t svt_aom_metalav1_cdf_gate(PictureParentControlSet* pcs, bool* retain_ref);
++int     svt_aom_metalav1_cdf_lag(const PictureParentControlSet* pcs);
 +int     svt_aom_metalav1_me_eob_gate(const PictureParentControlSet* pcs);
 +// pd_process.c: approximate GPU ME lane (submitted here, after the gate below)
 +void metalav1_submit_pcs_me_approx(SequenceControlSet* scs, PictureParentControlSet* pcs);
@@ -2838,7 +2945,72 @@ index 8762741..7dafced 100644
  #include "reference_object.h"
  #include "pic_demux_results.h"
  #include "pic_manager_queue.h"
-@@ -429,6 +437,18 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -187,6 +196,64 @@ ReferenceQueueEntry* search_ref_in_ref_queue(EncodeContext* enc_ctx, uint64_t re
+     return NULL;
+ }
+ 
++#ifdef METALAV1_ENABLE
++// The primary reference (the one whose final CDFs and global motion the picture inherits), as a REF_FRAME_MINUS1.
++// Upstream's rule: the first reference with the highest temporal layer that does not exceed the picture's own.
++// With svt_aom_metalav1_cdf_lag() = N the N most recently decoded distinct references are dropped first (one is always
++// kept), so that a picture inherits from a reference whose entropy coding has had time to finish. The choice depends
++// only on the prediction structure, never on timing. All references must be in the reference list; call with its mutex
++// held.
++static REF_FRAME_MINUS1 metalav1_primary_ref(EncodeContext* enc_ctx, const PictureParentControlSet* ppcs) {
++    const ReferenceQueueEntry* refs[ALT + 1];
++    bool                       dropped[ALT + 1] = {false};
++    for (int ref = LAST; ref <= ALT; ref++) {
++        refs[ref] = search_ref_in_ref_queue(
++            enc_ctx, ppcs->is_overlay ? ppcs->picture_number : ppcs->av1_ref_signal.ref_poc_array[ref]);
++    }
++    for (int n = svt_aom_metalav1_cdf_lag(ppcs); n > 0; n--) {
++        uint64_t newest = 0, oldest = UINT64_MAX;
++        for (int ref = LAST; ref <= ALT; ref++) {
++            if (!dropped[ref]) {
++                newest = MAX(newest, refs[ref]->decode_order);
++                oldest = MIN(oldest, refs[ref]->decode_order);
++            }
++        }
++        if (newest == oldest) {
++            break;
++        }
++        for (int ref = LAST; ref <= ALT; ref++) {
++            dropped[ref] = dropped[ref] || refs[ref]->decode_order == newest;
++        }
++    }
++    int primary = -1, max_layer = -1;
++    for (int ref = LAST; ref <= ALT; ref++) {
++        const int layer = (int)refs[ref]->temporal_layer_index;
++        if (!dropped[ref] && layer > max_layer && layer <= (int)ppcs->temporal_layer_index) {
++            max_layer = layer;
++            primary   = ref;
++        }
++    }
++    if (primary < 0) {
++        // no remaining reference at or below the picture's own layer: upstream falls back to LAST
++        primary = LAST;
++    }
++    return (REF_FRAME_MINUS1)primary;
++}
++
++// By default (CQP / CRF) an inheriting picture waits for the entropy coding of its primary reference only; the
++// bitstream is the same as with upstream's rule, which waits for all references. With VBR / CBR the packetization of
++// the other references also feeds rate control, so upstream's rule is kept there.
++// METALAV1_CDF_WAIT_ALL=1 / 0 forces upstream's / the primary-only rule.
++static bool metalav1_cdf_wait_all(const SequenceControlSet* scs) {
++    static int all = -2;
++    if (all == -2) {
++        const char* e = getenv("METALAV1_CDF_WAIT_ALL");
++        all           = e ? atoi(e) != 0 : -1;
++    }
++    return all >= 0 ? all != 0 : scs->static_config.rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF;
++}
++#endif
++
+ void svt_aom_init_enc_dec_segement(PictureParentControlSet* ppcs) {
+     SequenceControlSet* scs                  = ppcs->scs;
+     uint8_t             pic_width_in_sb      = (uint8_t)((ppcs->aligned_width + scs->sb_size - 1) / scs->sb_size);
+@@ -429,6 +496,18 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              }
          }
  
@@ -2857,7 +3029,7 @@ index 8762741..7dafced 100644
          // Overlay pics should be NREF
          if (pcs->is_ref) {
              svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
-@@ -454,7 +474,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -454,7 +533,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              ref_entry->decode_order                  = pcs->decode_order;
              ref_entry->refresh_frame_mask            = pcs->av1_ref_signal.refresh_frame_mask;
              ref_entry->dec_order_of_last_ref         = UINT64_MAX;
@@ -2869,7 +3041,71 @@ index 8762741..7dafced 100644
  
              CHECK_REPORT_ERROR(
                  (pcs->pred_struct_ptr->pred_struct_entry_count * REF_LIST_MAX_DEPTH < MAX_ELAPSED_IDR_COUNT),
-@@ -905,6 +929,17 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -571,6 +654,9 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+         }
+ 
+         bool refs_available = true;
++#ifdef METALAV1_ENABLE
++        REF_FRAME_MINUS1 mav1_primary = LAST;
++#endif
+         // For INTER frames, check that all references are available before starting the pic
+         if (entry_ppcs->slice_type == B_SLICE) {
+             // Snapshot eos
+@@ -592,11 +678,29 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+                     : (scs->static_config.rate_control_mode && entry_ppcs->temporal_layer_index == 0 &&
+                        !ref_entry->feedback_arrived && !terminating_sequence_flag_received)
+                     ? false
++#ifdef METALAV1_ENABLE
++                    : (entry_ppcs->frame_end_cdf_update_mode && metalav1_cdf_wait_all(scs) &&
++                       !ref_entry->frame_context_updated)
++#else
+                     : (entry_ppcs->frame_end_cdf_update_mode && !ref_entry->frame_context_updated)
++#endif
+                     ? false
+                     : ref_entry->reference_available;
+                 svt_release_mutex(enc_ctx->ref_pic_list_mutex);
+             }
++#ifdef METALAV1_ENABLE
++            if (refs_available && entry_ppcs->frame_end_cdf_update_mode) {
++                // Only the primary reference's CDFs are read, so only its entropy coding has to be finished.
++                svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
++                mav1_primary   = metalav1_primary_ref(enc_ctx, entry_ppcs);
++                ref_entry      = search_ref_in_ref_queue(enc_ctx,
++                                                    entry_ppcs->is_overlay
++                                                             ? entry_ppcs->picture_number
++                                                             : entry_ppcs->av1_ref_signal.ref_poc_array[mav1_primary]);
++                refs_available = ref_entry->frame_context_updated;
++                svt_release_mutex(enc_ctx->ref_pic_list_mutex);
++            }
++#endif
+         }
+ 
+         // If pic is not available to be started (e.g. refs not available or not in order), exit this pic
+@@ -809,7 +913,9 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+         svt_memset(child_pcs->ref_pic_r0, 0, sizeof(child_pcs->ref_pic_r0));
+         int8_t ref_index = 0;
+         if (entry_ppcs->slice_type == B_SLICE) {
++#ifndef METALAV1_ENABLE
+             int8_t max_temporal_index = -1;
++#endif
+             for (REF_FRAME_MINUS1 ref = LAST; ref < ALT + 1; ref++) {
+                 // hardcode the reference for the overlay frame
+                 uint64_t ref_poc = entry_ppcs->is_overlay ? entry_ppcs->picture_number
+@@ -823,9 +929,13 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+                 CHECK_REPORT_ERROR((ref_entry), enc_ctx->app_callback_ptr, EB_ENC_PM_ERROR10);
+ 
+                 if (entry_ppcs->frame_end_cdf_update_mode) {
++#ifdef METALAV1_ENABLE
++                    if (ref == mav1_primary) {
++#else
+                     if (max_temporal_index < (int8_t)ref_entry->temporal_layer_index &&
+                         (int8_t)ref_entry->temporal_layer_index <= child_pcs->temporal_layer_index) {
+                         max_temporal_index = (int8_t)ref_entry->temporal_layer_index;
++#endif
+ 
+                         // Note the ref_index (used for primary ref frame) is stored as a REF_FRAME_MINUS1 type, rather than the
+                         // LAST_FRAME type used elsewhere in the encoder
+@@ -905,6 +1015,25 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          RateControlTasks* rc_tasks = (RateControlTasks*)out_results_wrapper->object_ptr;
          rc_tasks->pcs_wrapper      = child_pcs->c_pcs_wrapper_ptr;
          rc_tasks->task_type        = RC_INPUT;
@@ -2882,6 +3118,14 @@ index 8762741..7dafced 100644
 +                    (unsigned)child_pcs->ppcs->pic_avg_variance, (unsigned long long)child_pcs->ppcs->norm_me_dist,
 +                    (unsigned)scs->static_config.qp, (int)child_pcs->ppcs->frame_end_cdf_update_mode,
 +                    (unsigned)child_pcs->ppcs->metalav1_mg_eob_x10000);
++            // references (LAST..ALT) and the one inherited from: "MAV1P <poc> <layer> <primary poc> <ref pocs>"
++            const uint64_t* rp = child_pcs->ppcs->av1_ref_signal.ref_poc_array;
++            const int       pr = child_pcs->ppcs->frm_hdr.primary_ref_frame;
++            fprintf(stderr, "MAV1P %llu %d %lld %llu %llu %llu %llu %llu %llu %llu\n",
++                    (unsigned long long)child_pcs->picture_number, (int)child_pcs->temporal_layer_index,
++                    pr == PRIMARY_REF_NONE ? -1ll : (long long)rp[pr], (unsigned long long)rp[0],
++                    (unsigned long long)rp[1], (unsigned long long)rp[2], (unsigned long long)rp[3],
++                    (unsigned long long)rp[4], (unsigned long long)rp[5], (unsigned long long)rp[6]);
 +        }
 +#endif
  
@@ -3243,8 +3487,81 @@ index 17470d4..68d41b3 100644
  #if SVT_AV1_NVTX
          // syscall(SYS_gettid) instead of gettid(): gettid() needs glibc 2.30+
          // (Aug 2019); the raw syscall works on older glibc and musl too.
+diff --git a/Source/Lib/Codec/sys_resource_manager.c b/Source/Lib/Codec/sys_resource_manager.c
+index feb6322..2f45935 100644
+--- a/Source/Lib/Codec/sys_resource_manager.c
++++ b/Source/Lib/Codec/sys_resource_manager.c
+@@ -259,6 +259,31 @@ static EbErrorType svt_muxing_queue_ctor(EbMuxingQueue* queue_ptr, uint32_t obje
+     return return_error;
+ }
+ 
++#ifdef METALAV1_ENABLE
++// Move the waiting object with the lowest sched_key (the oldest one among equals) to the head of the buffer; the
++// others keep their order. Only a handful of objects ever wait, so a scan is enough.
++static void svt_circular_buffer_lowest_key_to_front(EbCircularBuffer* bufferPtr) {
++    const uint32_t total    = bufferPtr->buffer_total_count;
++    uint32_t       best     = bufferPtr->head_index;
++    uint64_t       best_key = ((EbObjectWrapper*)bufferPtr->array_ptr[best])->sched_key;
++    for (uint32_t n = 1, i = best; n < bufferPtr->current_count; ++n) {
++        i                  = (i == total - 1) ? 0 : i + 1;
++        const uint64_t key = ((EbObjectWrapper*)bufferPtr->array_ptr[i])->sched_key;
++        if (key < best_key) {
++            best     = i;
++            best_key = key;
++        }
++    }
++    EbPtr object_ptr = bufferPtr->array_ptr[best];
++    while (best != bufferPtr->head_index) {
++        const uint32_t prev        = (best == 0) ? total - 1 : best - 1;
++        bufferPtr->array_ptr[best] = bufferPtr->array_ptr[prev];
++        best                       = prev;
++    }
++    bufferPtr->array_ptr[best] = object_ptr;
++}
++#endif
++
+ /**************************************
+  * svt_muxing_queue_assignation
+  **************************************/
+@@ -281,6 +306,11 @@ static EbErrorType svt_muxing_queue_assignation(EbMuxingQueue* queue_ptr) {
+         // Get the next process
+         svt_circular_buffer_pop_front(queue_ptr->process_queue, (void**)&process_fifo_ptr);
+ 
++#ifdef METALAV1_ENABLE
++        if (queue_ptr->by_key) {
++            svt_circular_buffer_lowest_key_to_front(queue_ptr->object_queue);
++        }
++#endif
+         // Get the next object
+         svt_circular_buffer_pop_front(queue_ptr->object_queue, (void**)&wrapper_ptr);
+ 
+diff --git a/Source/Lib/Codec/sys_resource_manager.h b/Source/Lib/Codec/sys_resource_manager.h
+index cad082d..fcbeec3 100644
+--- a/Source/Lib/Codec/sys_resource_manager.h
++++ b/Source/Lib/Codec/sys_resource_manager.h
+@@ -56,6 +56,10 @@ typedef struct EbObjectWrapper {
+ #if SRM_REPORT
+     uint64_t pic_number;
+ #endif
++#ifdef METALAV1_ENABLE
++    // sched_key - on a queue with by_key set, waiting objects are handed out lowest key first.
++    uint64_t sched_key;
++#endif
+ } EbObjectWrapper;
+ 
+ /*********************************************************************
+@@ -113,6 +117,9 @@ typedef struct EbMuxingQueue {
+     EbCircularBuffer* process_queue;
+     uint32_t          process_total_count;
+     EbFifo**          process_fifo_ptr_array;
++#ifdef METALAV1_ENABLE
++    bool by_key; // hand out waiting objects by sched_key (ties: oldest first) instead of in arrival order
++#endif
+ #if CONFIG_SINGLE_THREAD_KERNEL
+     bool  single_thread_mode; // bypass semaphores/mutexes at lp=1
+     void* st_dispatcher; // SvtKernelDispatcher* for pumping when pool is empty
 diff --git a/Source/Lib/Globals/enc_handle.c b/Source/Lib/Globals/enc_handle.c
-index 342fb13..48add07 100644
+index 342fb13..4950363 100644
 --- a/Source/Lib/Globals/enc_handle.c
 +++ b/Source/Lib/Globals/enc_handle.c
 @@ -33,6 +33,10 @@
@@ -3258,7 +3575,7 @@ index 342fb13..48add07 100644
  #include "rc_process.h"
  #include "md_config_process.h"
  #include "enc_dec_process.h"
-@@ -788,6 +792,19 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
+@@ -788,6 +792,35 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
              scs->motion_estimation_process_init_count = me_proc;
          }
      }
@@ -3275,10 +3592,38 @@ index 342fb13..48add07 100644
 +        }
 +    }
 +#endif
++#ifdef METALAV1_ENABLE
++    // Upstream runs 6 mode decision threads at lp 4-5 (8 at lp 6) however many cores there are. With entropy coding off
++    // the reference chain more pictures are ready at once and those threads become the limit: use one per core, up to
++    // 10. METALAV1_MD_THREADS=N sets the number, 0 keeps upstream's.
++    const char* mav1_md_env     = getenv("METALAV1_MD_THREADS");
++    uint32_t    mav1_md_threads = mav1_md_env ? (uint32_t)MAX(0, atoi(mav1_md_env)) : 0;
++    if (!mav1_md_env && lp >= PARALLEL_LEVEL_4 && !is_low_delay) {
++        mav1_md_threads = MAX(MIN(core_count, 10), scs->enc_dec_process_init_count);
++    }
++    if (mav1_md_threads > 0 && lp != PARALLEL_LEVEL_1) {
++        mav1_md_threads = clamp(mav1_md_threads, 1, max_md_proc);
++        scs->total_process_init_count += mav1_md_threads;
++        scs->total_process_init_count -= scs->enc_dec_process_init_count;
++        scs->enc_dec_process_init_count = mav1_md_threads;
++    }
++#endif
      scs->total_process_init_count += 6; // single processes count
      if (scs->static_config.pass == 0 || scs->static_config.pass == 2) {
          SVT_INFO("Level of Parallelism: %u\n", lp);
-@@ -2415,6 +2432,10 @@ EB_API EbErrorType svt_av1_enc_deinit(EbComponentType* svt_enc_component) {
+@@ -1877,6 +1910,11 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
+                &mode_decision_result_init_data,
+                NULL,
+                single_thread);
++#ifdef METALAV1_ENABLE
++        // Mode decision tasks are served by picture priority (svt_aom_metalav1_md_sched_key()).
++        const char* mav1_prio = getenv("METALAV1_MD_PRIO");
++        enc_handle_ptr->enc_dec_tasks_resource_ptr->full_queue->by_key = mav1_prio ? atoi(mav1_prio) != 0 : true;
++#endif
+     }
+ 
+     // EncDec Results
+@@ -2415,6 +2453,10 @@ EB_API EbErrorType svt_av1_enc_deinit(EbComponentType* svt_enc_component) {
      svt_shutdown_process(handle->dlf_results_resource_ptr);
      svt_shutdown_process(handle->cdef_results_resource_ptr);
      svt_shutdown_process(handle->rest_results_resource_ptr);
