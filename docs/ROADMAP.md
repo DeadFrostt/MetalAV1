@@ -257,6 +257,19 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   `METALAV1_HME_L1=1` (level 1 is opt-in since Phase 11; previously they silently duplicated stage 1);
   `scripts/run_frontier_p10.sh`'s `k_p6` variant does the same; `scripts/verify_exact_me.sh` also checks HME+L1
   byte-identity. Not yet run on Apple Silicon.
+- 2026-12-21 (host emulator, Linux x86-64 C kernels; **not yet measured on Apple Silicon**): thread-overhead groundwork
+  for next step 2. `tools/host_emu/lock_count.c` (LD_PRELOAD counter) on a 1080p clip, P10, `--lp 4`, 8 frames showed
+  ~28k `pthread_mutex_lock` calls per encode (~3.5k/frame): `assign_enc_dec_segments` ~27%, the per-64x64 ME
+  completion counter ~13%, TPL segment assignment + TPL bookkeeping ~14%, SVT system-resource FIFOs/muxing queue ~45%.
+  Replaced the ME and TPL completion mutexes with `__atomic_add_fetch(..., __ATOMIC_ACQ_REL)` counters and the
+  enc-dec/TPL segment-assignment mutexes with atomic dependency decrements + `__atomic_fetch_add` on
+  `current_seg_index` (all `#ifdef METALAV1_ENABLE`, original code kept in `#else`). Mutex lock/unlock pairs per
+  encode fell ~50% at P8/P10/P12 (P8 34,199 → 15,742; P10 28,153 → 13,514; P12 27,757 → 13,192), semaphore calls
+  unchanged; ~93% of the remaining locks are the system-resource FIFOs/muxing queue. Emulator output is byte-identical
+  to the pre-change build across 10 clip/preset configs (P4–P12, 8/10-bit, 360p/1080p), across `--lp 2/4/6` and
+  repeated runs; ASan and TSan clean; `verify_me_gate.sh` 16/16. Wall time on the x86 C-only emulator is unchanged
+  within noise (kernel time is only ~3% of CPU there), so whether the halved mutex count matters on M4's default
+  `lp 4` (~60 threads) still needs the Mac profile.
 
 ### Known weak spots
 
@@ -284,6 +297,10 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
    (2026-12-21) to train the shipped defaults (stale `METALAV1_BRAIN=1` override removed); it still has to run on a Mac.
 2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch;
    v4.3.1 already carries `CONFIG_SINGLE_THREAD_KERNEL` for `--lp 1`, the open question is default `lp 4` at P8–P12).
+   Host-emulator groundwork done 2026-12-21 (above): per-block ME/TPL completion mutexes and segment-assignment
+   mutexes replaced with atomics, ~50% fewer mutex calls at P8–P12, byte-identical, ASan/TSan clean; ~93% of the
+   remaining locks are the system-resource FIFOs/muxing queue. Next: sample `__psynch_*` / `semaphore_*` on the M4 to
+   see whether those remaining FIFO locks are actually hot, and whether cooperative dispatch for default `lp 4` pays.
 3. **Skip approximate Metal ME on low-EOB mini-GOPs at P8–P9** — implemented 2026-12-21, host-emulator verified
    (`tools/host_emu/verify_me_gate.sh`); remaining: A/B on Apple Silicon (`scripts/ab_matrix.py`, `snow_mnt` P8 CRF 30–42
    plus the high-bitrate P8–P9 clips) to confirm the `snow_mnt` recovery and that submitting from the picture manager

@@ -33,6 +33,15 @@ proves they are consumed.
 low-EOB and second high-EOB, and the environment overrides. It checks that a gated-off P8 encode is
 deterministic and byte-identical to `METALAV1_GPU=0`.
 
+`lock_count.c` is a small Linux/glibc `LD_PRELOAD` counter for the SVT threading paths (semaphore and mutex
+calls per encode), used to compare thread-overhead changes without a Mac:
+
+```bash
+gcc -shared -fPIC -O2 -o /tmp/lock_count.so tools/host_emu/lock_count.c -ldl -lpthread
+LD_PRELOAD=/tmp/lock_count.so build/host_emu/bin/SvtAv1EncApp -i clip.y4m --preset 10 --crf 30 --lp 4 -n 8 -b out.ivf
+# prints: [lock_count] sem_wait=... sem_post=... mutex_lock=... mutex_unlock=...
+```
+
 On x86 the build uses SVT's C kernels only (`METALAV1_EMU_C_ONLY=ON`, no NASM needed), so its SAD
 tie-breaking is the C reference's, which the GPU kernel and SVT's NEON kernels also follow.
 Synthetic clips are enough to exercise the logic, e.g.
