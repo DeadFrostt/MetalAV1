@@ -271,12 +271,13 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   within noise (kernel time is only ~3% of CPU there), so whether the halved mutex count matters on M4's default
   `lp 4` (~60 threads) still needs the Mac profile.
 
-- 2026-12-21 (Linux x86 AVX2 host; **not yet measured on Apple Silicon**): **Phase 12, reference chain without the
+- 2026-12-21 (Linux x86 AVX2 host; M4 on 2026-12-22): **Phase 12, reference chain without the
   wait** (BENCHMARKS §12). Bit-exact at every preset: an inheriting picture waits for the entropy coding of its primary
   reference only (upstream: all references), mode decision tasks are served by picture priority, one mode decision thread
   per core up to 10. At P6–P9, pictures the TPL EOB gate keeps inheriting now inherit from the second-newest reference:
   −0.04% (P6) / +0.20% (P8) mean BD-rate over six clips, so **P6–P9 output no longer matches stock where the gate stays
-  out** (`METALAV1_CDF_LAG=0` restores that). On the host snow_mnt gained 1.12x at P6 and 1.21x at P8; P10+ is neutral.
+  out** (`METALAV1_CDF_LAG=0` restores that). On the M4 (§12.5): snow_mnt 1.08x / 1.09x at P6 / P8, touchdown_pass and
+  pedestrian_area 1.02–1.04x, the other three clips and P10+ neutral.
   Switches: `METALAV1_CDF_WAIT_ALL`, `METALAV1_CDF_LAG`, `METALAV1_MD_PRIO`, `METALAV1_MD_PRIO_LEAF`,
   `METALAV1_MD_THREADS`.
 
@@ -302,9 +303,8 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
 
 ### Next steps, in order
 
-0. **Measure Phase 12 on the Mac:** `scripts/bench_phase12.sh` (separates the four changes). The thread count is the one
-   to watch: on the M4 the extra threads land on E cores. If inheriting from an older reference holds up, re-fit the
-   P6–P9 gate: it recovers most of the speed of dropping inheritance at less BD-rate risk.
+0. **Phase 12 is measured on the M4** (§12.5: +2–9% where inheritance stays on, neutral elsewhere). Open: re-fit the P6–P9
+   gate now that keeping inheritance costs less speed.
 1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier. The script was fixed
    (2026-12-21) to train the shipped defaults (stale `METALAV1_BRAIN=1` override removed); it still has to run on a Mac.
 2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch;
