@@ -127,7 +127,7 @@ target_link_libraries(metalav1_core PUBLIC
 )
 
 # --- Integrated Metal-Accelerated SVT-AV1 Encoder (Phase 2 + Phase 3) ---
-# Upstream SVT-AV1 is a git submodule pinned to v4.3.1; MetalAV1's integration hooks live in
+# Upstream SVT-AV1 is a git submodule pinned to GitHub main (997cac9c); MetalAV1's integration hooks live in
 # patches/svt-av1/*.patch (all METALAV1_ENABLE-guarded). Apply them on configure if not yet applied.
 set(_SVT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/SVT-AV1")
 if(METALAV1_BUILD_ENCODER AND NOT EXISTS "${_SVT_DIR}/CMakeLists.txt")
@@ -148,7 +148,7 @@ if(METALAV1_BUILD_ENCODER)
         elseif(NOT _already EQUAL 0)
             execute_process(COMMAND git apply "${_patch}" WORKING_DIRECTORY "${_SVT_DIR}" RESULT_VARIABLE _applied)
             if(NOT _applied EQUAL 0)
-                message(FATAL_ERROR "Failed to apply ${_patch} to third_party/SVT-AV1 (is the submodule at v4.3.1?)")
+                message(FATAL_ERROR "Failed to apply ${_patch} to third_party/SVT-AV1 (is the submodule at 997cac9c?)")
             endif()
             message(STATUS "Applied ${_patch}")
         endif()

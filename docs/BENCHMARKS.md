@@ -12,7 +12,7 @@ All numbers in this document were **actually executed and measured on Apple Sili
 | **Memory** | 16 GiB LPDDR5X Unified Memory |
 | **OS / Kernel** | macOS 27.2.1 (Darwin 27.2.0, arm64) |
 | **Compiler** | Apple Clang 21.0.0 (`clang-2100.3.25.1`), Metal compiler `32023.918` (`-O3 -std=metal3.1`) |
-| **Upstream Base** | SVT-AV1 `v4.3.1` (`462771f8`, runtime ASM level: `up to neon_i8mm`) |
+| **Upstream Base** | SVT-AV1 `v4.3.1` (`462771f8`, runtime ASM level: `up to neon_i8mm`) — historical runs below; the submodule is now pinned to upstream main `997cac9c` |
 
 ---
 
@@ -675,8 +675,9 @@ built around have no Arm SIMD version. The largest is in RDOQ (`svt_av1_optimize
 `svt_aom_quantize_inv_quantize`: 13–14% of busy CPU at P4, the hottest function of the encoder): on x86 the
 `TX_CLASS_2D` coefficient contexts are computed once per block by an AVX2 kernel and then read from a table,
 refreshed where a level changes; on Arm every coefficient recomputes its context from five neighbouring levels.
-MetalAV1 adds the NEON kernel (built from the helpers of the existing `svt_av1_get_nz_map_contexts_neon`) and
-enables the path on Arm; `METALAV1_RDOQ_NZ_CTX=0` selects the old path.
+MetalAV1 added the NEON kernel (built from the helpers of the existing `svt_av1_get_nz_map_contexts_neon`) and
+enabled the path on Arm; `METALAV1_RDOQ_NZ_CTX=0` selects the old path. Upstream main now carries the same NEON
+kernel (a54f54f3), so the patch keeps only the `METALAV1_RDOQ_NZ_CTX` runtime override.
 
 Correctness: `metalav1_rdoq_ctx_exact` (CTest): 4,024,000 contexts over all 19 transform sizes, every row count,
 level patterns from all-zero to saturated, NEON vs SVT's C kernel, 0 mismatches. Encodes with the path on and off

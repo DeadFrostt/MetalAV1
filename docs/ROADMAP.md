@@ -177,11 +177,13 @@ does `METALAV1_HME_ASYNC=1` turn P6+ positive), then the full-pel stage.
   hardware allows; taking entropy coding off the chain has a +5% / +2% ceiling. Consequence for the plan: every
   percent of mode-decision CPU removed from reference pictures is about a percent of fps, and that is where exact
   work should go next (RDOQ is 13% of busy CPU and still branch-bound; coefficient cost estimation 4–5%).
-- [x] 7.4b **RDOQ with precomputed contexts on Arm.** `svt_av1_optimize_b()` has a faster path that SVT-AV1 builds
-  for x86 only (`SVT_X86_ONLY_KERNEL_PATHS`), because the context kernel it needs had no Arm version. Added
+- [x] 7.4b **RDOQ with precomputed contexts on Arm.** `svt_av1_optimize_b()` had a faster path that SVT-AV1 v4.3.1
+  built for x86 only (`SVT_X86_ONLY_KERNEL_PATHS`), because the context kernel it needs had no Arm version. Added
   `svt_av1_get_nz_map_contexts_2d_rows_neon` (ASM_NEON/encodetxb_neon.c, `METALAV1_ENABLE`-guarded) and enabled the
   path on Arm (`METALAV1_RDOQ_NZ_CTX=0` to disable). Byte-identical encodes (40/40 pairs across P2–P10, 8/10-bit,
   CRF 20/40), CTest `metalav1_rdoq_ctx_exact` (4.0 M contexts, 0 mismatches), +1–2% fps, −1.2 to −1.6% cycles.
+  Upstream main now carries the same Arm kernel and enables it via `SVT_RDOQ_2D_CONTEXTS` (a54f54f3), so the
+  MetalAV1 patch keeps only the `METALAV1_RDOQ_NZ_CTX` runtime override and the branchless coefficient update.
   The other five x86-only paths (MDS0 source-variance context, full-pel window variance, temporal-filter source
   variance, fused TPL 16x16 N4 residual transform, grouped deblocking edges) need kernels that exist only for
   AVX-512 / AVX2 and sit in small parts of the profile (all variance kernels ~2.4% of busy CPU, deblocking ~1%,
@@ -221,7 +223,8 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   branchless RDOQ `update_coeff_simple`, lock-free thread-local caches for both `fetch_sb_me` and `ExactHme::lookup`,
   exact HME stage-2 defaulted off (measured −4.5% on M4 due to ~95% `gpu not ready`), lazy Metal init, fused single-pass
   `svt_open_loop_me.metal`, mini-GOP TPL EOB CDF inheritance gate (P6–P7 `>=2200`, P8–P9 `>=750`, resolution/bit-depth/RC
-  invariant), opt-in `METALAV1_ME_QUALITY=1`, and verified head-to-head against pristine stock SVT-AV1 `v4.3.1`.
+  invariant), opt-in `METALAV1_ME_QUALITY=1`, and verified head-to-head against pristine stock SVT-AV1 `v4.3.1`
+  (these measurements predate the submodule move to upstream main 997cac9c).
 - Shipped behaviour with the GPU on (no environment variables):
 
   | Presets | ME | Entropy-context inheritance | Bitstream vs stock SVT-AV1 v4.3.1 |
@@ -231,7 +234,8 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   | P8–P9 | Metal ME lane only when inheritance is off (TPL-EOB-gated, 2026-12-21), CPU ME otherwise; brain off | mini-GOP TPL EOB gate (`>= 750`) | differs where the lane runs (cuts `snow_mnt` P8 BD loss −74%); CPU-ME mini-GOPs identical to stock with `METALAV1_CDF_LAG=0` |
   | P10–P13 | Metal ME lane, brain off | off | differs |
 
-  `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and byte-identical output to stock SVT-AV1 v4.3.1 at every preset.
+  `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and byte-identical output to stock SVT-AV1
+  (v4.3.1 for the historical runs below; main 997cac9c is verified byte-identical with `METALAV1_CDF_LAG=0`) at every preset.
 - Measured gains vs pristine stock SVT-AV1 `v4.3.1` (ThinLTO + `-mcpu=native`, BENCHMARKS §11):
   P4 **1.01–1.065x** (bit-identical, −8 to −10.4% CPU cycles); P6 **1.04–1.135x** on high-bitrate clips, 0.98–1.00x elsewhere;
   P8 **1.09–1.195x** on high-bitrate clips (`snow_mnt` P8 BD loss reduced from +2.76% → +0.71%, `pedestrian` +0.61% → 0.00%);

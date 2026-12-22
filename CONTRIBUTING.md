@@ -33,7 +33,7 @@ Always build with Apple Clang (`/usr/bin/clang`, `/usr/bin/clang++`) and the act
 - **Keep a CPU fallback.** Every Metal path must be switchable off at runtime (`METALAV1_GPU=0`).
 - **Upstream isolation.** Changes inside `third_party/SVT-AV1` must be minimal and wrapped in
   `#ifdef METALAV1_ENABLE`. After editing there, run `scripts/sync_svt_patch.sh` and commit the updated
-  `patches/svt-av1/*.patch` (the submodule itself stays pinned to upstream v4.3.1).
+  `patches/svt-av1/*.patch` (the submodule itself stays pinned to upstream main at 997cac9c).
 - **No placeholders.** Don't commit stub kernels or simulated acceleration.
 - **Warnings.** Build cleanly with `-Wall -Wextra`.
 

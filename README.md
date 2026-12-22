@@ -3,7 +3,7 @@
 **An open-source AV1 encoder for Apple Silicon that uses the GPU (Metal) alongside the CPU (NEON) — built on SVT-AV1.**
 
 Apple Silicon Macs can decode AV1 in hardware (M3/M4) but have no AV1 *encoder* — VideoToolbox offers H.264, HEVC and
-ProRes only. MetalAV1 takes upstream [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1) (v4.3.1), keeps its rate
+ProRes only. MetalAV1 takes upstream [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1) (main, 997cac9c), keeps its rate
 control, entropy coding and bitstream writer, and moves work that suits a GPU onto Metal compute shaders running in
 unified memory next to the CPU encoder.
 
@@ -36,7 +36,7 @@ Full measurements, methodology and rejected ideas: [docs/BENCHMARKS.md](docs/BEN
                Apple Silicon unified memory (no copies between CPU and GPU)
  ┌──────────────────────────────┐        ┌───────────────────────────────────────┐
  │ CPU (NEON / DotProd / I8MM)  │        │ GPU (Metal compute)                   │
- │ SVT-AV1 v4.3.1 + MetalAV1    │◀──────▶│ exact HME window searches (pre-HME,   │
+ │ SVT-AV1 997cac9c + MetalAV1  │◀──────▶│ exact HME window searches (pre-HME,   │
  │ hooks: SVT's ME control flow │        │ level 0), bit-identical to SVT        │
  │ mode decision, rate          │        │ intra / reconstruction kernels        │
  │ control, entropy coding,     │        │ (bit-exact, verified vs dav1d)        │
@@ -44,7 +44,7 @@ Full measurements, methodology and rejected ideas: [docs/BENCHMARKS.md](docs/BEN
  └──────────────────────────────┘        └───────────────────────────────────────┘
 ```
 
-SVT-AV1 is a git submodule pinned to v4.3.1; MetalAV1's hooks are a small, `#ifdef METALAV1_ENABLE`-guarded patch in
+SVT-AV1 is a git submodule pinned to upstream main at 997cac9c; MetalAV1's hooks are a small, `#ifdef METALAV1_ENABLE`-guarded patch in
 [patches/svt-av1](patches/svt-av1) that CMake applies automatically. Design notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
@@ -128,7 +128,7 @@ src/metal/        Metal compute kernels (ME, intra, inverse transform/recon, loo
 src/backend/      Objective-C++ Metal runtime, buffer pools, command queues, SVT ME pipeline
 src/encoder/      CPU/NEON reference kernels, SVT reference shims, capture sink
 include/metalav1/ Public headers and the C bridge used by the SVT-AV1 hooks
-patches/svt-av1/  MetalAV1 integration hooks for SVT-AV1 v4.3.1 (auto-applied by CMake)
+patches/svt-av1/  MetalAV1 integration hooks for SVT-AV1 997cac9c (auto-applied by CMake)
 third_party/      SVT-AV1 submodule
 tests/            Bit-exactness tests (CTest)
 benchmarks/       Micro-benchmarks
