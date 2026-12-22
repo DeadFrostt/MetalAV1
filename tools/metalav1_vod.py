@@ -95,6 +95,7 @@ def encode_chunk(idx: int, enc_bin: Path, src: Path, out_ivf: Path,
         proc.stdin.close()
     except BrokenPipeError:
         pass
+    proc.stdin = None  # already closed; Python 3.9's communicate() would flush it again
     _, err = proc.communicate()
     if proc.returncode != 0:
         raise RuntimeError(f"Chunk {idx} failed (rc={proc.returncode}): {err.decode('utf-8', 'replace')}")
