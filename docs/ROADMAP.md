@@ -227,8 +227,8 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   | Presets | ME | Entropy-context inheritance | Bitstream vs stock SVT-AV1 v4.3.1 |
   |---|---|---|---|
   | P≤5 | exact GPU HME L0 (L1 opt-in) | on | **identical** (verified vs stock v4.3.1) |
-  | P6–P7 | CPU (zero Metal startup) | mini-GOP TPL EOB gate (`>= 2200`) | identical where gate stays out |
-  | P8–P9 | Metal ME lane only when inheritance is off (TPL-EOB-gated, 2026-12-21), CPU ME otherwise; brain off | mini-GOP TPL EOB gate (`>= 750`) | differs where the lane runs (cuts `snow_mnt` P8 BD loss −74%); CPU-ME mini-GOPs identical to stock |
+  | P6–P7 | CPU (zero Metal startup) | mini-GOP TPL EOB gate (`>= 2200`); from the second-newest reference where on | differs (identical where gate stays out with `METALAV1_CDF_LAG=0`) |
+  | P8–P9 | Metal ME lane only when inheritance is off (TPL-EOB-gated, 2026-12-21), CPU ME otherwise; brain off | mini-GOP TPL EOB gate (`>= 750`) | differs where the lane runs (cuts `snow_mnt` P8 BD loss −74%); CPU-ME mini-GOPs identical to stock with `METALAV1_CDF_LAG=0` |
   | P10–P13 | Metal ME lane, brain off | off | differs |
 
   `METALAV1_GPU=0` and `METALAV1_ME_EXACT=1` give upstream behaviour and byte-identical output to stock SVT-AV1 v4.3.1 at every preset.
@@ -271,6 +271,16 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
   within noise (kernel time is only ~3% of CPU there), so whether the halved mutex count matters on M4's default
   `lp 4` (~60 threads) still needs the Mac profile.
 
+- 2026-12-21 (Linux x86 AVX2 host; M4 on 2026-12-22): **Phase 12, reference chain without the
+  wait** (BENCHMARKS §12). Bit-exact at every preset: an inheriting picture waits for the entropy coding of its primary
+  reference only (upstream: all references), mode decision tasks are served by picture priority, one mode decision thread
+  per core up to 10. At P6–P9, pictures the TPL EOB gate keeps inheriting now inherit from the second-newest reference:
+  −0.04% (P6) / +0.20% (P8) mean BD-rate over six clips, so **P6–P9 output no longer matches stock where the gate stays
+  out** (`METALAV1_CDF_LAG=0` restores that). On the M4 (§12.5): snow_mnt 1.08x / 1.09x at P6 / P8, touchdown_pass and
+  pedestrian_area 1.02–1.04x, the other three clips and P10+ neutral.
+  Switches: `METALAV1_CDF_WAIT_ALL`, `METALAV1_CDF_LAG`, `METALAV1_MD_PRIO`, `METALAV1_MD_PRIO_LEAF`,
+  `METALAV1_MD_THREADS`.
+
 ### Known weak spots
 
 1. `snow_mnt` P8 at CRF 30 measured `0.93x` on the short 220-frame clip when the TPL EOB gate kept CDF inheritance on while
@@ -293,6 +303,8 @@ Read this section first. Evidence for every number is in `docs/BENCHMARKS.md` §
 
 ### Next steps, in order
 
+0. **Phase 12 is measured on the M4** (§12.5: +2–9% where inheritance stays on, neutral elsewhere). Open: re-fit the P6–P9
+   gate now that keeping inheritance costs less speed.
 1. **Re-run `scripts/build_pgo.sh`** on the Phase 11 tree and measure the full P4–P12 frontier. The script was fixed
    (2026-12-21) to train the shipped defaults (stale `METALAV1_BRAIN=1` override removed); it still has to run on a Mac.
 2. **Thread overhead at fast presets:** profile semaphore / dispatch overhead (`!2659` cooperative single-thread dispatch;

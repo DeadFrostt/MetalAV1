@@ -31,7 +31,7 @@ fail=0
 # run <log> <frames> <clip> <preset> <rate-control args> [ENV=VAL ...] -> encodes, sets REQS and LAST
 run() {
   local log="$1" frames="$2" clip="$3" preset="$4" rc="$5"; shift 5
-  env METALAV1_STATS=1 "$@" "$ENC" -i "$clip" --preset "$preset" $rc -n "$frames" -b "$TMP/out.ivf" \
+  env METALAV1_STATS=1 METALAV1_CDF_LAG=0 "$@" "$ENC" -i "$clip" --preset "$preset" $rc -n "$frames" -b "$TMP/out.ivf" \
     >/dev/null 2>"$log"
   local line
   line=$(grep -a 'approximate ME requests=' "$log" | tail -1 || true)
@@ -59,6 +59,11 @@ run "$TMP/low_p8_b.log" 32 "$TMP/low.y4m" 8 "--crf 30"
 cmp -s "$TMP/low_p8.ivf" "$TMP/out.ivf" && echo "ok   low-EOB clip, P8: deterministic bitstream" || { echo "FAIL: repeated run differs"; fail=1; }
 env METALAV1_GPU=0 "$ENC" -i "$TMP/low.y4m" --preset 8 --crf 30 -n 32 -b "$TMP/low_cpu.ivf" >/dev/null 2>&1
 cmp -s "$TMP/low_p8.ivf" "$TMP/low_cpu.ivf" && echo "ok   low-EOB clip, P8: bitstream == CPU-only (METALAV1_GPU=0)" || { echo "FAIL: gated encode differs from CPU-only"; fail=1; }
+
+# ... which holds for the ME gate itself: METALAV1_CDF_LAG=0 above. By default these pictures inherit from an older
+# reference, which changes the bitstream but must not bring the approximate ME back.
+run "$TMP/low_lag.log" 32 "$TMP/low.y4m" 8 "--crf 30" METALAV1_CDF_LAG=1
+expect "low-EOB clip, P8, inheriting from an older reference: requests" "$REQS" eq 0
 
 # 2. Same clip with the gate disabled: every inter picture reaches the lane (proves the clip is low-EOB, not ME-less).
 run "$TMP/low_nogate.log" 32 "$TMP/low.y4m" 8 "--crf 30" METALAV1_ME_EOB_GATE=0

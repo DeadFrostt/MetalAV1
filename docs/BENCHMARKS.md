@@ -1026,3 +1026,81 @@ Changes measured here:
 | `real_pedestrian_1080p` | P8 | +0.61% | **−0.00%** | **−0.73% / −0.50% / −0.41%** |
 | `crowd_run_1080p50` | P10 | −1.60% | **−1.60%** | **−5.17% / −7.14% / −6.81%** (`1.230x` equal-quality) |
 
+
+## Phase 12 — Reference chain without the wait: primary-only wait, older-reference CDFs, MD priority (2026-12-21)
+
+**§12.2–12.4 were measured on a Linux x86-64 host; §12.5 is the M4.** Xeon E5-2680 v3, AVX2 build of the host emulator tree
+(`tools/host_emu`, `METALAV1_EMU_C_ONLY=OFF`), pinned to 10 cores of one socket, `--lp 4` (the M4's default level),
+1080p, 130 frames, CRF 30. No Metal runs here: ME is on the CPU in every arm. The machine is shared; single cells carry
+about ±5–10%. BD-rate depends only on the bitstream, so it carries over up to C/NEON/AVX2 kernel differences. The speed
+numbers do not carry over: on the M4 entropy coding is faster relative to mode decision (§8 puts the ceiling of removing
+it from the chain at +5% / +2% at P4). `scripts/bench_phase12.sh` is the Mac measurement.
+
+### 12.1 What changed
+
+1. **Wait for the primary reference only (bit-exact).** An inheriting picture starts from the CDFs of one reference, but
+   upstream holds it until *all* its references are packetized. It now waits for that one. CQP/CRF only: with VBR/CBR the
+   packetization of the other references also feeds rate control (short VBR clips changed output), so upstream's rule stays.
+2. **Mode decision tasks by picture priority (bit-exact).** Decode order, non-reference pictures 8 positions back,
+   instead of arrival order.
+3. **One mode decision thread per core, up to 10 (bit-exact).** Upstream uses 6 at lp 4–5, 8 at lp 6.
+4. **Inherit from an older reference (changes the bitstream).** Where the P6–P9 gate keeps inheritance on, the most
+   recently decoded reference is skipped when choosing the primary one. Not used at P≤5, P10+, VBR/CBR or low delay.
+
+### 12.2 BD-rate against upstream's inheritance (CRF 24/32/40/50, PSNR-Y / SSIM-dB, decoded with libdav1d)
+
+| Clip | P6 older ref | P6 no inheritance | P8 older ref | P8 no inheritance | P10 older ref | P10 no inheritance |
+|---|---:|---:|---:|---:|---:|---:|
+| park_joy | +0.02 / −0.06 | −0.71 / −1.11 | −0.12 / −0.15 | −0.23 / −0.45 | −0.11 / −0.10 | +0.25 / +0.18 |
+| crowd_run | −0.07 / −0.07 | −0.32 / −0.56 | −0.03 / −0.05 | +0.61 / +0.45 | −0.39 / −0.34 | −0.35 / −0.67 |
+| pedestrian_area | −0.18 / −0.18 | −0.54 / −0.50 | −0.13 / −0.08 | +0.27 / +0.56 | −0.77 / −0.61 | +0.51 / +0.34 |
+| snow_mnt | −0.21 / −0.21 | **+3.58** / +1.87 | +0.46 / +0.64 | **+2.35** / −0.01 | +0.25 / +0.21 | +0.62 / +0.62 |
+| red_kayak | −0.07 / −0.04 | +0.44 / +0.08 | −0.04 / −0.11 | +0.42 / +0.10 | −0.14 / −0.21 | +0.45 / +0.05 |
+| touchdown_pass | +0.23 / +0.30 | −1.14 / +0.22 | +1.03 / +1.51 | −1.74 / +0.60 | −1.20 / −0.66 | −0.45 / +0.92 |
+| **mean** | **−0.04 / −0.04** | +0.22 / +0.00 | **+0.20 / +0.29** | +0.28 / +0.21 | **−0.39 / −0.28** | +0.17 / +0.24 |
+
+Worst case for the older reference: touchdown_pass P8, +1.03%. Skipping two references (`METALAV1_CDF_LAG=2`) or lagging
+reference pictures only gave no consistent advantage.
+
+### 12.3 Speed against the previous defaults (best of 7 / median of 7, interleaved)
+
+| Clip | P6 | P8 | P10 | P12 |
+|---|---:|---:|---:|---:|
+| snow_mnt | **1.122 / 1.045** | **1.210 / 1.217** | 1.012 / 1.004 | 1.007 / 0.980 |
+| crowd_run | **1.105 / 1.073** | 0.999 / 1.012 | 1.015 / 1.034 | 1.012 / 0.963 |
+| pedestrian_area | 1.042 / 0.989 | 0.996 / 1.091 | 1.037 / 0.984 | 1.020 / 0.997 |
+| park_joy | 0.977 / 1.095 | 1.038 / 0.954 | 1.012 / 1.011 | 0.969 / 0.985 |
+
+The gain is where inheritance stays on (low-bitrate content at P6–P9, which got nothing from §9). At P10+ inheritance was
+already off and the change is neutral. At P4 the three bit-exact changes together measured 1.129 / 1.108 (snow_mnt),
+0.981 / 1.070 (crowd_run) and 1.073 / 1.265 (red_kayak) against upstream's rules, best / median of 4.
+
+The changes depend on each other: at park_joy P8 (`--lp 4`, best of 5) the older reference alone gave 1.09x with 6 threads
+and 1.24x with 10, while 10 threads with upstream's waiting gave 0.89x.
+
+### 12.4 Checks
+
+`tools/host_emu/verify_cdf_wait.sh`: 1–3 are byte-identical to upstream's rules at P4/6/8/10, `--lp` 2/4/6, overlays,
+tiles, low delay and VBR; 4 is deterministic and the encoder's reconstruction equals dav1d's output. `verify_me_gate.sh`
+passes. ThreadSanitizer: no reports (P8, `--lp 4`).
+
+### 12.5 Apple M4 (2026-12-22)
+
+Release + ThinLTO, no PGO, default `--lp`, 130 frames 1080p, CRF 30, best of N interleaved rounds, on battery. A Linux VM
+kept about one core busy throughout, so absolute fps is low. `thr0` is the shipped configuration with upstream's 6 mode
+decision threads. Ratios against the previous defaults:
+
+| Clip | P4 (N=3) | P6 (N=9) | P8 (N=9) | P10 (N=5) | thr0 P6 / P8 | size P6 / P8 |
+|---|---:|---:|---:|---:|---:|---:|
+| snow_mnt | 1.034 | **1.079** | **1.086** | 1.037 | 1.080 / 1.078 | +0.5% / +0.3% |
+| touchdown_pass | — | **1.033** | 1.022 | — | 1.036 / 1.013 | +0.1% / −0.2% |
+| pedestrian_area | — | 1.035 (N=5) | 1.033 (N=5) | 0.998 | — | +0.3% / −0.6% |
+| park_joy | 1.027 | 0.996 | 1.008 | 0.995 | 0.990 / 1.009 | = |
+| crowd_run | — | 0.997 (N=5) | 1.013 (N=5) | 1.012 | — | = |
+| red_kayak | — | 0.999 | 1.008 | — | 0.998 / 1.008 | = |
+
+- 2–9% where the gate keeps inheritance on, nothing where it is already off, no regression beyond 0.5%.
+- The extra mode decision threads neither help nor hurt on the M4 (within 1%).
+- A first 5-round pass showed park_joy P6 at 1.21x; 9 rounds gave 0.996x (the baseline had been disturbed: 62 vs 81 fps).
+- MD5 on snow_mnt, park_joy and touchdown_pass at P4/6/8/10: with `METALAV1_CDF_LAG=0` identical to the previous
+  defaults everywhere; the defaults are identical at P4 and P10 and gave the same output in three runs at every preset.
