@@ -17,6 +17,7 @@ FRAMES, FRAME_BYTES = 130, 6 + 1920 * 1080 * 3 // 2
 CRFS = [34, 42, 50, 58]
 METRICS = ["psnr", "ssim", "msssim", "hvs", "xpsnr", "neg", "vmaf"]
 VB = "--enable-variance-boost 1 --variance-boost-strength "
+LAM, LEAF = "--lambda-scale-factors ", "102,90,102,102,102,102,102"
 STAGES = {
     "smoke": {"p8": "8", "p10": "10"},
     # one setting at a time, P6 against plain P4
@@ -28,6 +29,12 @@ STAGES = {
         "p6 tune0": "6 --tune 0", "p6 tune2": "6 --tune 2", "p6 tune4": "6 --tune 4",
         "p6 ac0.5": "6 --ac-bias 0.5", "p6 ac1": "6 --ac-bias 1.0",
         "p6 qm": "6 --enable-qm 1 --qm-min 0", "p6 sharp1": "6 --sharpness 1", "p6 tf1": "6 --tf-strength 1",
+    },
+    # rate-distortion lambda per frame type (/128), against plain P6
+    "lambda": {
+        "p6": "6", "p6 lam102": "6 " + LAM + "102,102,102,102,102,102,102", "p6 lam96": "6 " + LAM + "96,96,96,96,96,96,96",
+        "p6 leaf90": "6 " + LAM + LEAF, "p6 ac1": "6 --ac-bias 1.0", "p6 ac1 leaf90": "6 --ac-bias 1.0 " + LAM + LEAF,
+        "p4": "4", "p4 leaf90": "4 " + LAM + LEAF,
     },
 }
 
@@ -87,7 +94,7 @@ def measure(args, src, ivf):
                    "[0:v]settb=1/25,setpts=N[a];[1:v]settb=1/25,setpts=N[b];[a][b]xpsnr", "-f", "null", "-"])
         db = lambda v: -10 * math.log10(max(1 - v, 1e-9))
         return dict(psnr=m["psnr_y"], ssim=db(m["float_ssim"]), msssim=db(m["float_ms_ssim"]), hvs=m["psnr_hvs"],
-                    xpsnr=float(re.search(r"XPSNR\s+y: *([\d.]+)", x)[1]), neg=m["neg"], vmaf=m["vmaf"])
+                    xpsnr=float(re.search(r"XPSNR\s+y: *([\d.]+)", x)[1]), neg=m["neg"], vmaf=m["vmaf"], cb=m["psnr_cb"], cr=m["psnr_cr"])
     finally:
         for f in (dec, js):
             if os.path.exists(f):
