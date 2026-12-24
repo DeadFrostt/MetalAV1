@@ -83,7 +83,7 @@ def measure(args, src, ivf):
             d = json.load(f)
         assert len(d["frames"]) == FRAMES, (ivf, len(d["frames"]))
         m = {k: v["mean"] for k, v in d["pooled_metrics"].items()}
-        x = quiet(["ffmpeg", "-hide_banner", "-nostdin", "-i", dec, "-i", src, "-lavfi",
+        x = quiet(["ffmpeg", "-hide_banner", "-nostdin", "-i", src, "-i", dec, "-lavfi",
                    "[0:v]settb=1/25,setpts=N[a];[1:v]settb=1/25,setpts=N[b];[a][b]xpsnr", "-f", "null", "-"])
         db = lambda v: -10 * math.log10(max(1 - v, 1e-9))
         return dict(psnr=m["psnr_y"], ssim=db(m["float_ssim"]), msssim=db(m["float_ms_ssim"]), hvs=m["psnr_hvs"],
