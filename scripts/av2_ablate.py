@@ -7,7 +7,7 @@ The encoder must be built from a source tree prepared by tools/av2/instrument.py
   3. the switches are stacked in order of price (size change per CPU change), keeping one setting per site.
 Size change is at equal quality, from the base curve. CPU is user + system time. Results are cached in OUT.
 """
-import argparse, json, math, os, subprocess, time
+import argparse, concurrent.futures as cf, json, math, os, subprocess, time
 import perceptual_sweep as ps
 
 ap = argparse.ArgumentParser()
@@ -23,6 +23,10 @@ ap.add_argument("--curve", nargs="*", type=int, default=[140, 155, 170, 185, 200
 ap.add_argument("--start", default="", help="switches always on, SITE:PRESET,...")
 ap.add_argument("--extra", nargs="*", default=[], help="only measure these combinations of switches")
 ap.add_argument("--stack", type=int, default=30, help="how many stacking steps")
+ap.add_argument("--tune", nargs="*", default=[], help="moves to try, SITE:VALUE; from --start keep every move that pays off")
+ap.add_argument("--exchange", type=float, default=13, help="--tune: percent of size that a CPU change by factor e is worth")
+ap.add_argument("--rounds", type=int, default=2)
+ap.add_argument("--jobs", type=int, default=1, help="clips measured at the same time")
 ap.add_argument("--threads", type=int, default=os.cpu_count())
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
@@ -41,7 +45,7 @@ ps.FRAMES = args.frames
 
 
 def run(clip, switches, q, hit=None):
-    ab = ",".join(x for x in (args.start, switches) if x)
+    ab = switches if args.tune else ",".join(x for x in (args.start, switches) if x)
     name = f"{clip}_m{args.base}_{q}_{ab.replace(':', 'p').replace(',', '_') or 'base'}"
     if len(name) > 180:
         import hashlib
@@ -97,7 +101,8 @@ def rate_at(c, metric, v):
 
 
 def score(switches):
-    rs = [run(c, switches, args.qindex) for c in args.only]
+    with cf.ThreadPoolExecutor(args.jobs) as ex:
+        rs = list(ex.map(lambda c: run(c, switches, args.qindex), args.only))
     if err := next((r for r in rs if "error" in r), None):
         return dict(error=err["error"])
     ref = [run(c, "", args.qindex) for c in args.only]
@@ -119,6 +124,33 @@ print("curve:", {c: [(r["q"], r["bytes"], round(r["psnr"], 2), round(r["cpu"], 1
 if args.extra:
     for x in args.extra:
         show(x, score(x))
+    raise SystemExit
+if args.tune:
+    as_text = lambda d: ",".join(f"{a}:{b}" for a, b in sorted(d.items()))
+    value = lambda s: s["cost"] + args.exchange * math.log(s["cpu"])
+    cur = {int(a): int(b) for a, b in (x.split(":") for x in args.start.split(",") if x)}
+    now = score(as_text(cur))
+    show("start", now)
+    print(f"value {value(now):+.2f} (lower is better)", flush=True)
+    for n in range(args.rounds):
+        moved = False
+        for mv in args.tune:
+            i, v = map(int, mv.split(":"))
+            if cur.get(i) == v:
+                continue
+            new = {**cur, i: v}
+            if v == -999:  # back to the preset's own setting
+                if i not in cur:
+                    continue
+                del new[i]
+            r = score(as_text(new))
+            ok = "error" not in r and value(r) < value(now) - 0.25
+            show(("KEEP " if ok else "     ") + mv + ("" if "error" in r else f"  value {value(r):+.2f}"), r)
+            if ok:
+                cur, now, moved = new, r, True
+        print(f"round {n + 1}: value {value(now):+.2f} cpu {now['cpu']:.3f} switches {as_text(cur)}", flush=True)
+        if not moved:
+            break
     raise SystemExit
 sites, single = {s["id"]: s for s in json.load(open(args.sites))}, []
 fast = args.direction == "faster"
