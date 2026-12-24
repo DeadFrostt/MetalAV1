@@ -97,17 +97,7 @@ body = t[i:j]
 for n, f in enumerate(LEVELS):
     body, k = re.subn(rf"(?<!\w)pcs->{f}\b(?! *=)", f"AB_LEVEL(pcs->{f}, {940 + 2 * n})", body)
     assert k, f
-# Numbers 992 and up limit the candidates of the second pass (even: all frames, odd: frames other than base)
-pair = lambda f, n: f"    if (pd_pass == PD_PASS_1) {{\n        if (pcs->temporal_layer_index)\n            AB_KNOB({f}, {n + 1});\n        AB_KNOB({f}, {n});\n    }}\n"
-m = "    svt_aom_set_wm_controls(ctx,"
-body = body.replace(m, pair("ctx->near_drl_cap", 994) + pair("ctx->near_near_drl_cap", 996) + pair("ctx->tip_injection", 998)
-                    + pair("ctx->global_mv_injection", 1000) + m, 1)
-m = "    svt_aom_set_dist_based_ref_pruning_controls(ctx,"
-body = body.replace(m, pair("ctx->max_refs", 992) + m, 1)
-assert "992)" in body and "994)" in body
 t = t[:i] + body + t[j:]
-i = t.index("    return tip_level;")
-t = t[:i] + "    AB_KNOB(tip_level, 1002);\n" + t[i:]
 open(path, "w").write(t)
 with open(path, "a") as f:
     f.write("""
