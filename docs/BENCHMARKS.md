@@ -1105,3 +1105,24 @@ decision threads. Ratios against the previous defaults:
 - A first 5-round pass showed park_joy P6 at 1.21x; 9 rounds gave 0.996x (the baseline had been disturbed: 62 vs 81 fps).
 - MD5 on snow_mnt, park_joy and touchdown_pass at P4/6/8/10: with `METALAV1_CDF_LAG=0` identical to the previous
   defaults everywhere; the defaults are identical at P4 and P10 and gave the same output in three runs at every preset.
+
+---
+
+## Phase 13 — SVT-AV1 main (997cac9c) instead of v4.3.1 (2026-12-22)
+
+**Compression** (Linux x86 host, rules of §12: AVX2 host build, `METALAV1_GPU=0`, `--lp 4`, six 1080p clips of 130 frames,
+CRF 34/42/50/58, libdav1d decode). BD-rate PSNR-Y / SSIM against the previous submodule: P4 −0.98 / −1.02%, P6 −1.15 / −1.15%,
+P8 −1.28 / −1.25%, better on every clip, CPU unchanged within noise. With `METALAV1_GPU=0 METALAV1_CDF_LAG=0` the output is
+byte-identical to pristine 997cac9c at P4/6/8/10 on two synthetic clips. Upstream VBR is nondeterministic at `--lp` > 1 at
+this commit.
+
+**Speed** (Apple M4, GPU on, CRF 42, 130 frames, 5 runs, median fps):
+
+| Clip | P4 old → new | P6 old → new |
+|---|---|---|
+| park_joy | 37.4 → 38.1 (1.018x) | 64.8 → 66.6 (1.029x) |
+| red_kayak | 37.3 → 37.7 (1.009x) | 68.1 → 70.1 (1.029x) |
+| pedestrian_area | 56.1 → 56.2 (1.002x) | 98.1 → 99.5 (1.014x) |
+| touchdown_pass | 57.4 → 57.8 (1.008x) | 92.8 → 93.7 (1.010x) |
+
+A few single runs were far slower (18-28 fps, cause unknown); the medians are unaffected.
