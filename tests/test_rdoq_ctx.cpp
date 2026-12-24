@@ -1,5 +1,5 @@
-// Bit-exactness of the NEON RDOQ context kernel MetalAV1 adds to SVT-AV1
-// (svt_av1_get_nz_map_contexts_2d_rows_neon) against SVT's C kernel, for every transform size, every
+// Bit-exactness of the NEON RDOQ context kernel (svt_av1_get_nz_map_contexts_2d_rows_neon,
+// added by MetalAV1 and now also in upstream main) against SVT's C kernel, for every transform size, every
 // row count RDOQ can ask for, and level distributions from all-zero to saturated.
 #include <cstdint>
 #include <cstdio>

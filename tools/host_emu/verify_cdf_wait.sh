@@ -51,6 +51,8 @@ for clip in "$@"; do
   exact "$clip" "--preset 8 --crf 35 --lp 4 --tile-columns 1"
   exact "$clip" "--preset 9 --crf 35 --lp 4 --pred-struct 1"
 done
-exact "$1" "--preset 8 --rc 1 --tbr 1500 --lp 4"
+# Upstream 997cac9c VBR is nondeterministic at lp > 1 (verified on a pristine build: repeated runs differ);
+# check the VBR path single-threaded, where upstream is deterministic.
+exact "$1" "--preset 8 --rc 1 --tbr 1500 --lp 1"
 [[ $fail == 0 ]] && echo "PASS" || echo "FAIL"
 exit $fail

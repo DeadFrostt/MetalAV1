@@ -12,7 +12,7 @@ All numbers in this document were **actually executed and measured on Apple Sili
 | **Memory** | 16 GiB LPDDR5X Unified Memory |
 | **OS / Kernel** | macOS 27.2.1 (Darwin 27.2.0, arm64) |
 | **Compiler** | Apple Clang 21.0.0 (`clang-2100.3.25.1`), Metal compiler `32023.918` (`-O3 -std=metal3.1`) |
-| **Upstream Base** | SVT-AV1 `v4.3.1` (`462771f8`, runtime ASM level: `up to neon_i8mm`) |
+| **Upstream Base** | SVT-AV1 `v4.3.1` (`462771f8`, runtime ASM level: `up to neon_i8mm`) — historical runs below; the submodule is now pinned to upstream main `997cac9c` |
 
 ---
 
@@ -675,8 +675,9 @@ built around have no Arm SIMD version. The largest is in RDOQ (`svt_av1_optimize
 `svt_aom_quantize_inv_quantize`: 13–14% of busy CPU at P4, the hottest function of the encoder): on x86 the
 `TX_CLASS_2D` coefficient contexts are computed once per block by an AVX2 kernel and then read from a table,
 refreshed where a level changes; on Arm every coefficient recomputes its context from five neighbouring levels.
-MetalAV1 adds the NEON kernel (built from the helpers of the existing `svt_av1_get_nz_map_contexts_neon`) and
-enables the path on Arm; `METALAV1_RDOQ_NZ_CTX=0` selects the old path.
+MetalAV1 added the NEON kernel (built from the helpers of the existing `svt_av1_get_nz_map_contexts_neon`) and
+enabled the path on Arm; `METALAV1_RDOQ_NZ_CTX=0` selects the old path. Upstream main now carries the same NEON
+kernel (a54f54f3), so the patch keeps only the `METALAV1_RDOQ_NZ_CTX` runtime override.
 
 Correctness: `metalav1_rdoq_ctx_exact` (CTest): 4,024,000 contexts over all 19 transform sizes, every row count,
 level patterns from all-zero to saturated, NEON vs SVT's C kernel, 0 mismatches. Encodes with the path on and off
@@ -1104,3 +1105,24 @@ decision threads. Ratios against the previous defaults:
 - A first 5-round pass showed park_joy P6 at 1.21x; 9 rounds gave 0.996x (the baseline had been disturbed: 62 vs 81 fps).
 - MD5 on snow_mnt, park_joy and touchdown_pass at P4/6/8/10: with `METALAV1_CDF_LAG=0` identical to the previous
   defaults everywhere; the defaults are identical at P4 and P10 and gave the same output in three runs at every preset.
+
+---
+
+## Phase 13 — SVT-AV1 main (997cac9c) instead of v4.3.1 (2026-12-22)
+
+**Compression** (Linux x86 host, rules of §12: AVX2 host build, `METALAV1_GPU=0`, `--lp 4`, six 1080p clips of 130 frames,
+CRF 34/42/50/58, libdav1d decode). BD-rate PSNR-Y / SSIM against the previous submodule: P4 −0.98 / −1.02%, P6 −1.15 / −1.15%,
+P8 −1.28 / −1.25%, better on every clip, CPU unchanged within noise. With `METALAV1_GPU=0 METALAV1_CDF_LAG=0` the output is
+byte-identical to pristine 997cac9c at P4/6/8/10 on two synthetic clips. Upstream VBR is nondeterministic at `--lp` > 1 at
+this commit.
+
+**Speed** (Apple M4, GPU on, CRF 42, 130 frames, 5 runs, median fps):
+
+| Clip | P4 old → new | P6 old → new |
+|---|---|---|
+| park_joy | 37.4 → 38.1 (1.018x) | 64.8 → 66.6 (1.029x) |
+| red_kayak | 37.3 → 37.7 (1.009x) | 68.1 → 70.1 (1.029x) |
+| pedestrian_area | 56.1 → 56.2 (1.002x) | 98.1 → 99.5 (1.014x) |
+| touchdown_pass | 57.4 → 57.8 (1.008x) | 92.8 → 93.7 (1.010x) |
+
+A few single runs were far slower (18-28 fps, cause unknown); the medians are unaffected.

@@ -1,6 +1,6 @@
 # SVT-AV1 integration patch
 
-`third_party/SVT-AV1` is a git submodule pinned to upstream SVT-AV1 **v4.3.1**
+`third_party/SVT-AV1` is a git submodule pinned to upstream SVT-AV1 **main at commit `997cac9c`**
 (https://github.com/AOMediaCodec/SVT-AV1). MetalAV1's hooks into the encoder are kept here as a patch
 instead of a fork, so they stay small, reviewable and easy to rebase:
 

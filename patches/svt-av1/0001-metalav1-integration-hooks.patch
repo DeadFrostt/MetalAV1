@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 2262e91..e741f96 100644
+index 2262e91b9..e741f9689 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -711,6 +711,11 @@ if(UNIX AND NOT APPLE)
@@ -15,10 +15,10 @@ index 2262e91..e741f96 100644
  add_subdirectory(Source/Lib)
  if(BUILD_APPS)
 diff --git a/Source/App/app_config.c b/Source/App/app_config.c
-index dd98b6a..6b19d17 100644
+index 3d560acd6..51e209c59 100644
 --- a/Source/App/app_config.c
 +++ b/Source/App/app_config.c
-@@ -1296,7 +1296,14 @@ EbConfig* svt_config_ctor() {
+@@ -1337,7 +1337,14 @@ EbConfig* svt_config_ctor() {
      app_cfg->injector_frame_rate = 60;
      app_cfg->roi_map_file        = NULL;
      app_cfg->fgs_table_path      = NULL;
@@ -33,42 +33,8 @@ index dd98b6a..6b19d17 100644
  
      return app_cfg;
  }
-diff --git a/Source/Lib/ASM_NEON/encodetxb_neon.c b/Source/Lib/ASM_NEON/encodetxb_neon.c
-index 2a4a208..c06d8bd 100644
---- a/Source/Lib/ASM_NEON/encodetxb_neon.c
-+++ b/Source/Lib/ASM_NEON/encodetxb_neon.c
-@@ -597,6 +597,29 @@ void svt_av1_get_nz_map_contexts_neon(const uint8_t* const levels, const int16_t
-     }
- }
- 
-+#ifdef METALAV1_ENABLE
-+// TX_CLASS_2D contexts of the first rows rows (all rows for width 4 and 8): the NEON counterpart of
-+// svt_av1_get_nz_map_contexts_2d_rows_avx2(), so that RDOQ's precomputed-context path (full_loop.c) can run on
-+// Arm. Bit-identical to svt_av1_get_nz_map_contexts_2d_rows_c() on the rows it writes.
-+void svt_av1_get_nz_map_contexts_2d_rows_neon(const uint8_t* const levels, const TxSize tx_size, const int32_t rows,
-+                                              int8_t* const coeff_contexts) {
-+    uint8_t* const  coefficients = (uint8_t* const)coeff_contexts;
-+    const int32_t   real_width   = tx_size_wide[tx_size];
-+    const int32_t   real_height  = tx_size_high[tx_size];
-+    const int32_t   width        = get_txb_wide(tx_size);
-+    const int32_t   height       = get_txb_high(tx_size);
-+    const int32_t   stride       = width + TX_PAD_HOR;
-+    const ptrdiff_t offsets[3]   = {0 * stride + 2, 1 * stride + 1, 2 * stride + 0};
-+    if (width == 4) {
-+        get_4_nz_map_contexts_2d(levels, height, height, offsets, coefficients);
-+    } else if (width == 8) {
-+        get_8_coeff_contexts_2d(levels, height, height, offsets, coefficients);
-+    } else {
-+        get_16n_coeff_contexts_2d(levels, real_width, real_height, width, rows, offsets, coefficients);
-+    }
-+}
-+#endif
-+
- static inline uint8x8_t compute_sum(uint8x16_t in, uint8x16_t prev_in) {
-     uint16x8_t sum = vpaddlq_u8(in);
-     sum            = vpadalq_u8(sum, prev_in);
 diff --git a/Source/Lib/CMakeLists.txt b/Source/Lib/CMakeLists.txt
-index 4d0b098..1ca5ed0 100644
+index 4d0b098ef..1ca5ed06c 100644
 --- a/Source/Lib/CMakeLists.txt
 +++ b/Source/Lib/CMakeLists.txt
 @@ -133,6 +133,9 @@ set_target_properties(SvtAv1Enc PROPERTIES EXPORT_NAME ${SVT_AV1_TARGET})
@@ -81,36 +47,8 @@ index 4d0b098..1ca5ed0 100644
  
  file(GLOB API_HEADERS ${PROJECT_SOURCE_DIR}/Source/API/*.h)
  set_target_properties(SvtAv1Enc PROPERTIES PUBLIC_HEADER "${API_HEADERS}")
-diff --git a/Source/Lib/Codec/aom_dsp_rtcd.c b/Source/Lib/Codec/aom_dsp_rtcd.c
-index ac21671..a19ffb9 100644
---- a/Source/Lib/Codec/aom_dsp_rtcd.c
-+++ b/Source/Lib/Codec/aom_dsp_rtcd.c
-@@ -1039,6 +1039,9 @@ void svt_aom_setup_rtcd_internal(EbCpuFlags flags) {
-     SET_ONLY_C(svt_aom_ifft4x4_float, svt_aom_ifft4x4_float_c);
- #endif // CONFIG_ENABLE_FILM_GRAIN
-     SET_NEON(svt_av1_get_nz_map_contexts, svt_av1_get_nz_map_contexts_c, svt_av1_get_nz_map_contexts_neon);
-+#ifdef METALAV1_ENABLE
-+    SET_NEON(svt_av1_get_nz_map_contexts_2d_rows, svt_av1_get_nz_map_contexts_2d_rows_c, svt_av1_get_nz_map_contexts_2d_rows_neon);
-+#endif
-     SET_NEON(svt_search_one_dual, svt_search_one_dual_c, svt_search_one_dual_neon);
-     SET_NEON_NEON_DOTPROD_SVE_NEOVERSE_V2(svt_sad_loop_kernel, svt_sad_loop_kernel_c, svt_sad_loop_kernel_neon, svt_sad_loop_kernel_neon_dotprod, svt_sad_loop_kernel_sve, svt_sad_loop_kernel_neoverse_v2);
- #if CONFIG_ENABLE_PSAD_SEARCH
-diff --git a/Source/Lib/Codec/aom_dsp_rtcd.h b/Source/Lib/Codec/aom_dsp_rtcd.h
-index 9fd9bac..9ca98aa 100644
---- a/Source/Lib/Codec/aom_dsp_rtcd.h
-+++ b/Source/Lib/Codec/aom_dsp_rtcd.h
-@@ -1404,6 +1404,9 @@ void svt_aom_downsample_2d_neon(uint8_t *input_samples, uint32_t input_stride, u
- void svt_av1_txb_init_levels_neon(const TranLow *const coeff, const int32_t width, const int32_t height, uint8_t *const levels);
- 
- void svt_av1_get_nz_map_contexts_neon(const uint8_t *const levels, const int16_t *const scan, const uint16_t eob, TxSize tx_size, const TxClass tx_class, int8_t *const coeff_contexts);
-+#ifdef METALAV1_ENABLE
-+void svt_av1_get_nz_map_contexts_2d_rows_neon(const uint8_t *const levels, const TxSize tx_size, const int32_t rows, int8_t *const coeff_contexts);
-+#endif
- 
- uint64_t svt_search_one_dual_neon(int *lev0, int *lev1, int nb_strengths, uint64_t** mse[2], int sb_count, int start_gi, int end_gi);
- 
 diff --git a/Source/Lib/Codec/bitstream_unit.c b/Source/Lib/Codec/bitstream_unit.c
-index 643ad2e..3bdf713 100644
+index 643ad2e45..3bdf71354 100644
 --- a/Source/Lib/Codec/bitstream_unit.c
 +++ b/Source/Lib/Codec/bitstream_unit.c
 @@ -241,10 +241,15 @@ void svt_od_ec_encode_bool_eq_q15(OdEcEnc* enc, int val) {
@@ -172,7 +110,7 @@ index 643ad2e..3bdf713 100644
  #if OD_MEASURE_EC_OVERHEAD
      enc->entropy -= OD_LOG2((double)(OD_ICDF(fh) - OD_ICDF(fl)) / CDF_PROB_TOP.);
 diff --git a/Source/Lib/Codec/cabac_context_model.h b/Source/Lib/Codec/cabac_context_model.h
-index d623560..5665faf 100644
+index d6235608c..5665fafd5 100644
 --- a/Source/Lib/Codec/cabac_context_model.h
 +++ b/Source/Lib/Codec/cabac_context_model.h
 @@ -73,6 +73,10 @@ static INLINE uint8_t get_prob(unsigned int num, unsigned int den) {
@@ -216,7 +154,7 @@ index d623560..5665faf 100644
          const int c = cdf[i];
          cdf[i]      = (AomCdfProb)(i < val ? c + ((CDF_PROB_TOP - c) >> rate) : c - (c >> rate));
 diff --git a/Source/Lib/Codec/cdef_process.c b/Source/Lib/Codec/cdef_process.c
-index 84670a4..8902abe 100644
+index 84670a452..8902abe26 100644
 --- a/Source/Lib/Codec/cdef_process.c
 +++ b/Source/Lib/Codec/cdef_process.c
 @@ -27,6 +27,12 @@
@@ -435,7 +373,7 @@ index 84670a4..8902abe 100644
              // Get Empty Cdef Results to Rest
              svt_get_empty_object(context_ptr->cdef_output_fifo_ptr, &cdef_results_wrapper);
 diff --git a/Source/Lib/Codec/cdef_process.h b/Source/Lib/Codec/cdef_process.h
-index febc647..3564087 100644
+index febc64746..3564087c7 100644
 --- a/Source/Lib/Codec/cdef_process.h
 +++ b/Source/Lib/Codec/cdef_process.h
 @@ -23,4 +23,10 @@ EbErrorType svt_aom_cdef_context_ctor(EbThreadContext* thread_ctx, const EbEncHa
@@ -450,7 +388,7 @@ index febc647..3564087 100644
 +
  #endif
 diff --git a/Source/Lib/Codec/dlf_process.c b/Source/Lib/Codec/dlf_process.c
-index 2d995c7..225ffae 100644
+index 2d995c7c3..225ffae2e 100644
 --- a/Source/Lib/Codec/dlf_process.c
 +++ b/Source/Lib/Codec/dlf_process.c
 @@ -21,6 +21,12 @@
@@ -487,7 +425,7 @@ index 2d995c7..225ffae 100644
      for (segment_index = 0; segment_index < pcs->cdef_segments_total_count; ++segment_index) {
          // Get Empty DLF Results to Cdef
 diff --git a/Source/Lib/Codec/ec_process.c b/Source/Lib/Codec/ec_process.c
-index 43199ee..c16a37c 100644
+index 43199eecd..c16a37ca7 100644
 --- a/Source/Lib/Codec/ec_process.c
 +++ b/Source/Lib/Codec/ec_process.c
 @@ -22,6 +22,9 @@
@@ -522,7 +460,7 @@ index 43199ee..c16a37c 100644
              pcs->ppcs->avg_qp = ((pcs->ppcs->tot_qindex / pcs->ppcs->valid_qindex_area) + 2) >> 2;
          }
 diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
-index f367dff..75e5ada 100644
+index a61b81094..b66440fcd 100644
 --- a/Source/Lib/Codec/enc_dec_process.c
 +++ b/Source/Lib/Codec/enc_dec_process.c
 @@ -32,6 +32,11 @@
@@ -537,7 +475,7 @@ index f367dff..75e5ada 100644
  
  static void copy_mv_rate(PictureControlSet* pcs, MdRateEstimationContext* dst_rate) {
      FrameHeader*                   frm_hdr  = &pcs->ppcs->frm_hdr;
-@@ -202,6 +207,23 @@ static void reset_enc_dec(EncDecContext* ed_ctx, PictureControlSet* pcs, Sequenc
+@@ -204,6 +209,23 @@ static void reset_enc_dec(EncDecContext* ed_ctx, PictureControlSet* pcs, Sequenc
      return;
  }
  
@@ -561,7 +499,7 @@ index f367dff..75e5ada 100644
  /******************************************************
   * Update MD Segments
   *
-@@ -259,6 +281,20 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -261,6 +283,20 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
          // The entire picture is provided by the MDC process, so
          // no logic is necessary to clear input dependencies.
          // Reset enc_dec segments
@@ -582,7 +520,7 @@ index f367dff..75e5ada 100644
          for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
              segmentPtr->row_array[row_index].current_seg_index = segmentPtr->row_array[row_index].starting_seg_index;
          }
-@@ -268,14 +304,22 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -270,14 +306,22 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
          taskPtr->input_type = ENCDEC_TASKS_CONTINUE;
          ++segmentPtr->row_array[0].current_seg_index;
          continue_processing_flag = true;
@@ -605,7 +543,7 @@ index f367dff..75e5ada 100644
          break;
  
      case ENCDEC_TASKS_CONTINUE:
-@@ -288,6 +332,15 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -290,6 +334,15 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
  
          // Right Neighbor
          if (segment_index < segmentPtr->row_array[row_segment_index].ending_seg_index) {
@@ -621,7 +559,7 @@ index f367dff..75e5ada 100644
              svt_block_on_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
  
              --segmentPtr->dep_map.dependency_map[right_segment_index];
-@@ -300,11 +353,24 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -302,11 +355,24 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
              }
  
              svt_release_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
@@ -646,7 +584,7 @@ index f367dff..75e5ada 100644
              svt_block_on_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
  
              --segmentPtr->dep_map.dependency_map[bottom_left_segment_index];
-@@ -319,6 +385,7 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -321,6 +387,7 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
                  }
              }
              svt_release_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
@@ -654,7 +592,7 @@ index f367dff..75e5ada 100644
          }
  
          if (feedback_row_index > 0) {
-@@ -329,6 +396,9 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
+@@ -331,6 +398,9 @@ static bool assign_enc_dec_segments(EncDecSegments* segmentPtr, uint16_t* segmen
              feedback_task->enc_dec_segment_row = feedback_row_index;
              feedback_task->pcs_wrapper         = taskPtr->pcs_wrapper;
              feedback_task->tile_group_index    = taskPtr->tile_group_index;
@@ -664,7 +602,7 @@ index f367dff..75e5ada 100644
              svt_post_full_object(wrapper_ptr);
          }
  
-@@ -1964,6 +2034,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
+@@ -1965,6 +2035,128 @@ static void get_max_min_pd0_depths(PictureControlSet* pcs, ModeDecisionContext*
      }
  }
  
@@ -793,7 +731,7 @@ index f367dff..75e5ada 100644
  static void perform_pred_depth_refinement(PictureControlSet* pcs, ModeDecisionContext* ctx, PC_TREE* pc_tree,
                                            MdScan* mds, const int mi_row, const int mi_col) {
      // Get max/min PD0 selected block sizes
-@@ -2736,6 +2928,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2746,6 +2938,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
      ed_ctx->tile_group_index = enc_dec_tasks->tile_group_index;
      ed_ctx->coded_sb_count   = 0;
      segments_ptr             = pcs->enc_dec_segment_ctrl[ed_ctx->tile_group_index];
@@ -805,7 +743,7 @@ index f367dff..75e5ada 100644
      // SB Constants
      uint8_t  sb_size                = (uint8_t)scs->sb_size;
      uint8_t  sb_size_log2           = (uint8_t)svt_log2f(sb_size);
-@@ -2780,6 +2977,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2791,6 +2988,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                  enc_dec_re_encode_tasks_ptr->tile_group_index = tile_group_idx;
  
                  // Post the Full Results Object
@@ -815,7 +753,7 @@ index f367dff..75e5ada 100644
                  svt_post_full_object(enc_dec_re_encode_tasks_wrapper);
              }
  
-@@ -2809,6 +3009,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2820,6 +3020,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
  #endif
              }
          }
@@ -827,7 +765,7 @@ index f367dff..75e5ada 100644
          // Segment-loop
          while (assign_enc_dec_segments(
                     segments_ptr, &segment_index, enc_dec_tasks, ed_ctx->enc_dec_feedback_fifo_ptr) == true) {
-@@ -2938,6 +3143,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2952,6 +3157,53 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      ed_ctx->md_ctx->is_subres_safe = (uint8_t)~0;
                      // Signal initialized here; if needed, will be set in md_encode_block before MDS3
                      md_ctx->need_hbd_comp_mds3 = 0;
@@ -881,7 +819,7 @@ index f367dff..75e5ada 100644
                      bool skip_pd_pass_0 = (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_64x64 &&
                                             (scs->super_block_size == 64 || ed_ctx->md_ctx->max_block_size == 64)) ||
                          (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_32x32 &&
-@@ -3002,6 +3254,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3016,6 +3268,15 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                          if (md_ctx->pd0_ctrls.pd0_level < PD0_LVL_6) {
                              lpd1_detector_post_pd0(pcs, md_ctx, md_ctx->pc_tree);
                          }
@@ -897,7 +835,7 @@ index f367dff..75e5ada 100644
                          // Force pred depth only for modes where that is not the default
                          if (md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1) {
                              ed_ctx->md_ctx->depth_refinement_ctrls.mode = PD0_DEPTH_PRED_PART_ONLY;
-@@ -3043,6 +3304,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3057,6 +3318,87 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      } else {
                          svt_aom_sig_deriv_enc_dec_default(pcs, ed_ctx->md_ctx);
                      }
@@ -985,7 +923,7 @@ index f367dff..75e5ada 100644
                      // If there is only one depth and no NSQ search at PD1, then the partition structure
                      // is fixed.
                      md_ctx->fixed_partition = md_ctx->pred_depth_only && md_ctx->md_disallow_nsq_search;
-@@ -3175,6 +3517,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3195,6 +3537,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
          bool last_sb_flag = (pcs->sb_total_count == pcs->enc_dec_coded_sb_count);
          svt_release_mutex(pcs->intra_mutex);
  
@@ -993,9 +931,9 @@ index f367dff..75e5ada 100644
 +        metalav1_pipe_trace_span("md_task", mav1_task_pic, mav1_task_tl, mav1_task_begin);
 +#endif
          if (last_sb_flag) {
+             svt_av1_rc_sb_rc_finish(pcs);
              bool do_recode = false;
-             if (scs->enc_ctx->recode_loop != DISALLOW_RECODE) {
-@@ -3213,6 +3558,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3236,6 +3581,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      enc_dec_re_encode_tasks_ptr->tile_group_index = tile_group_idx;
  
                      // Post the Full Results Object
@@ -1005,7 +943,7 @@ index f367dff..75e5ada 100644
                      svt_post_full_object(enc_dec_re_encode_tasks_wrapper);
                  }
  
-@@ -3256,6 +3604,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3279,6 +3627,9 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                  svt_get_empty_object(ed_ctx->enc_dec_output_fifo_ptr, &enc_dec_results_wrapper);
                  enc_dec_results              = (EncDecResults*)enc_dec_results_wrapper->object_ptr;
                  enc_dec_results->pcs_wrapper = enc_dec_tasks->pcs_wrapper;
@@ -1016,7 +954,7 @@ index f367dff..75e5ada 100644
                  // Post EncDec Results
                  svt_post_full_object(enc_dec_results_wrapper);
 diff --git a/Source/Lib/Codec/enc_dec_tasks.h b/Source/Lib/Codec/enc_dec_tasks.h
-index 84178e0..c402aa9 100644
+index 84178e050..c402aa9fa 100644
 --- a/Source/Lib/Codec/enc_dec_tasks.h
 +++ b/Source/Lib/Codec/enc_dec_tasks.h
 @@ -38,6 +38,11 @@ typedef struct EncDecTasksInitData {
@@ -1032,7 +970,7 @@ index 84178e0..c402aa9 100644
       * Extern Function Declarations
       **************************************/
 diff --git a/Source/Lib/Codec/enc_intra_prediction.c b/Source/Lib/Codec/enc_intra_prediction.c
-index c891fe6..071ef47 100644
+index c891fe673..071ef47a9 100644
 --- a/Source/Lib/Codec/enc_intra_prediction.c
 +++ b/Source/Lib/Codec/enc_intra_prediction.c
 @@ -13,6 +13,10 @@
@@ -1147,7 +1085,7 @@ index c891fe6..071ef47 100644
  #if CONFIG_ENABLE_HIGH_BIT_DEPTH
  static void build_intra_predictors_high(const MacroBlockD* xd,
 diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
-index 64e9f51..ba880f0 100644
+index 7d6a3c54f..0995d32fd 100644
 --- a/Source/Lib/Codec/enc_mode_config.c
 +++ b/Source/Lib/Codec/enc_mode_config.c
 @@ -2046,6 +2046,187 @@ uint16_t svt_aom_get_max_can_count(EncMode enc_mode, bool rtc) {
@@ -1351,7 +1289,7 @@ index 64e9f51..ba880f0 100644
      //User accessible setting for forcing different levels of
      //high bit depth mode decision; also has a check to make sure
 diff --git a/Source/Lib/Codec/entropy_coding.c b/Source/Lib/Codec/entropy_coding.c
-index 43cb119..c85595a 100644
+index 956095c7f..fe91db50b 100644
 --- a/Source/Lib/Codec/entropy_coding.c
 +++ b/Source/Lib/Codec/entropy_coding.c
 @@ -480,6 +480,103 @@ static int32_t av1_write_coeffs_txb_1d(PictureParentControlSet* ppcs, FRAME_CONT
@@ -1467,7 +1405,7 @@ index 43cb119..c85595a 100644
      cul_level = AOMMIN(COEFF_CONTEXT_MASK, cul_level);
      set_dc_sign(&cul_level, coeff_buffer_ptr[0]);
 diff --git a/Source/Lib/Codec/full_loop.c b/Source/Lib/Codec/full_loop.c
-index af34d10..302dbbc 100644
+index 88a979cd7..bbef67c6a 100644
 --- a/Source/Lib/Codec/full_loop.c
 +++ b/Source/Lib/Codec/full_loop.c
 @@ -18,6 +18,10 @@
@@ -1485,9 +1423,9 @@ index af34d10..302dbbc 100644
                                  log_scale);
  }
  
-+// RDOQ with precomputed TX_CLASS_2D contexts. Upstream builds this path on x86 only, where the context kernel has
-+// an AVX2 version; MetalAV1 adds the NEON kernel (svt_av1_get_nz_map_contexts_2d_rows_neon) and enables it on
-+// Arm (METALAV1_RDOQ_NZ_CTX=0 falls back to the per-coefficient path). Both paths make identical decisions.
++// RDOQ with precomputed TX_CLASS_2D contexts (upstream SVT_RDOQ_2D_CONTEXTS: x86 AVX2 and Arm NEON).
++// MetalAV1 keeps a runtime override on Arm (METALAV1_RDOQ_NZ_CTX=0 falls back to the per-coefficient path);
++// both paths make identical decisions.
 +#if defined(METALAV1_ENABLE) && defined(ARCH_AARCH64)
 +static int metalav1_rdoq_nz_ctx_on(void) {
 +    static int on = -1;
@@ -1497,9 +1435,9 @@ index af34d10..302dbbc 100644
 +    }
 +    return on;
 +}
-+#define SVT_RDOQ_NZ_CTX_PATH metalav1_rdoq_nz_ctx_on()
++#define SVT_RDOQ_NZ_CTX_PATH (SVT_RDOQ_2D_CONTEXTS && metalav1_rdoq_nz_ctx_on())
 +#else
-+#define SVT_RDOQ_NZ_CTX_PATH SVT_X86_ONLY_KERNEL_PATHS
++#define SVT_RDOQ_NZ_CTX_PATH SVT_RDOQ_2D_CONTEXTS
 +#endif
 +
  static INLINE int get_lower_levels_ctx_general(int is_last, int scan_idx, int bwl, int height, const uint8_t* levels,
@@ -1535,16 +1473,16 @@ index af34d10..302dbbc 100644
          return;
      }
      if (qc == 0) {
-@@ -1209,7 +1246,7 @@ static void svt_av1_optimize_b(PictureControlSet* pcs, ModeDecisionContext* ctx,
+@@ -1227,7 +1264,7 @@ static void svt_av1_optimize_b(PictureControlSet* pcs, ModeDecisionContext* ctx,
      }
      DECLARE_ALIGNED(32, int8_t, nz_ctx_buf[32 * 32]);
      int8_t* nz_ctx = NULL;
--    if (SVT_X86_ONLY_KERNEL_PATHS && tx_class == TX_CLASS_2D && *eob > 8) {
+-    if (SVT_RDOQ_2D_CONTEXTS && tx_class == TX_CLASS_2D && *eob > 8) {
 +    if (SVT_RDOQ_NZ_CTX_PATH && tx_class == TX_CLASS_2D && *eob > 8) {
          // the visited positions lie on the anti-diagonals up to that of the last one
          const int last = scan[*eob - 1];
          const int rows = AOMMIN(height, ((last >> bwl) + (last & (width - 1)) + 2) & ~1);
-@@ -1813,6 +1850,14 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
+@@ -1842,6 +1879,14 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
              (ctx->rdoq_ctrls.skip_uv && component_type != COMPONENT_LUMA)) {
              perform_rdoq = 0;
          }
@@ -1557,9 +1495,9 @@ index af34d10..302dbbc 100644
 +        }
 +#endif
      }
-     if (perform_rdoq) {
- #if CONFIG_ENABLE_HIGH_BIT_DEPTH
-@@ -1867,7 +1912,11 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
+     // RDOQ normally starts from fp levels; with inter_quant_b, inter blocks start from deadzone (quantize_b) levels
+     // and RDOQ still runs on them, so perform_rdoq stays set
+@@ -1899,7 +1944,11 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
          // eob_perc >= th  <=>  eob*100 >= th*(w*h) for positive integers; avoids a per-TU divide.
          const int eob_scaled = (*eob) * 100;
          const int wh         = width * height;
@@ -1571,7 +1509,7 @@ index af34d10..302dbbc 100644
              perform_rdoq = 0;
          }
          if (perform_rdoq && (eob_scaled >= ctx->rdoq_ctrls.eob_fast_th * wh)) {
-@@ -1961,6 +2010,25 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
+@@ -1994,6 +2043,25 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
      (void)hbd;
  #endif
      {
@@ -1597,7 +1535,7 @@ index af34d10..302dbbc 100644
          svt_aom_inv_transform_recon8bit(rec_coeff_buffer + coeff_offset,
                                          pred_buffer + pred_offset,
                                          pred_stride,
-@@ -1971,6 +2039,13 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
+@@ -2004,6 +2072,13 @@ void svt_aom_inv_transform_recon_wrapper(PictureControlSet* pcs, ModeDecisionCon
                                          component_type,
                                          eob,
                                          svt_av1_is_lossless_segment(pcs, ctx->blk_ptr->segment_id));
@@ -1612,10 +1550,10 @@ index af34d10..302dbbc 100644
  }
  
 diff --git a/Source/Lib/Codec/md_config_process.c b/Source/Lib/Codec/md_config_process.c
-index c7457c2..f30e4c3 100644
+index b3246cb3a..7094b5742 100644
 --- a/Source/Lib/Codec/md_config_process.c
 +++ b/Source/Lib/Codec/md_config_process.c
-@@ -1086,6 +1086,9 @@ EbErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
+@@ -1088,6 +1088,9 @@ EbErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
          enc_dec_tasks->tile_group_index = tile_group_idx;
  
          // Post the Full Results Object
@@ -1626,7 +1564,7 @@ index c7457c2..f30e4c3 100644
  
          if (rc_results->superres_recode) {
 diff --git a/Source/Lib/Codec/me_process.c b/Source/Lib/Codec/me_process.c
-index 1d4d2d0..9b1ca01 100644
+index 1d4d2d0cc..9b1ca0180 100644
 --- a/Source/Lib/Codec/me_process.c
 +++ b/Source/Lib/Codec/me_process.c
 @@ -33,6 +33,10 @@
@@ -1673,7 +1611,7 @@ index 1d4d2d0..9b1ca01 100644
                      }
                  }
 diff --git a/Source/Lib/Codec/motion_estimation.c b/Source/Lib/Codec/motion_estimation.c
-index d395874..15582cc 100644
+index 02046a36f..4956ae5a2 100644
 --- a/Source/Lib/Codec/motion_estimation.c
 +++ b/Source/Lib/Codec/motion_estimation.c
 @@ -29,6 +29,30 @@
@@ -1707,7 +1645,7 @@ index d395874..15582cc 100644
  
  /********************************************
   * Constants
-@@ -825,6 +849,29 @@ static void sixteenth_sad_loop(MeContext* me_ctx, EbPictureBufferDesc* ref_pic,
+@@ -795,6 +819,29 @@ static void sixteenth_sad_loop(MeContext* me_ctx, EbPictureBufferDesc* ref_pic,
                                 uint32_t block_width, uint32_t block_height, uint64_t* best_sad, int16_t* x, int16_t* y,
                                 uint8_t skip_search_line, int16_t sa_width, int16_t sa_height) {
      const bool full = me_ctx->hme_search_method == FULL_SAD_SEARCH;
@@ -1737,7 +1675,7 @@ index d395874..15582cc 100644
  #if EN_AVX512_SUPPORT
      const uint16_t* sea = full ? ref_pic->sea_full : ref_pic->sea_sub;
      if (svt_aom_use_avx512 && sea && block_width == 16 && block_height == 16 &&
-@@ -860,6 +907,22 @@ static void sixteenth_sad_loop(MeContext* me_ctx, EbPictureBufferDesc* ref_pic,
+@@ -830,6 +877,22 @@ static void sixteenth_sad_loop(MeContext* me_ctx, EbPictureBufferDesc* ref_pic,
                          skip_search_line,
                          sa_width,
                          sa_height);
@@ -1760,7 +1698,7 @@ index d395874..15582cc 100644
  }
  
  // Perform HME Level 0 for one 64x64 block on the given picture
-@@ -1946,6 +2009,39 @@ static void hme_level_1_dedup(MeContext* me_ctx, int16_t org_x, int16_t org_y, u
+@@ -1916,6 +1979,39 @@ static void hme_level_1_dedup(MeContext* me_ctx, int16_t org_x, int16_t org_y, u
          const HmeRect r = parts[cur][p];
          uint64_t      sad;
          int16_t       x = 0, y = 0;
@@ -1800,7 +1738,7 @@ index d395874..15582cc 100644
          svt_sad_loop_kernel(&me_ctx->quarter_b64_buffer[0],
                              full ? me_ctx->quarter_b64_buffer_stride : me_ctx->quarter_b64_buffer_stride * 2,
                              &ref->y_buffer[(org_x + r.x) + (org_y + r.y) * ref->y_stride],
-@@ -1959,6 +2055,13 @@ static void hme_level_1_dedup(MeContext* me_ctx, int16_t org_x, int16_t org_y, u
+@@ -1929,6 +2025,13 @@ static void hme_level_1_dedup(MeContext* me_ctx, int16_t org_x, int16_t org_y, u
                              0,
                              r.w,
                              r.h);
@@ -1814,7 +1752,7 @@ index d395874..15582cc 100644
          x += r.x;
          y += r.y;
          if (sad < best || (sad == best && (y < by || (y == by && x < bx)))) {
-@@ -2341,6 +2444,507 @@ static void init_zz_sad(PictureParentControlSet* pcs, MeContext* me_ctx, uint32_
+@@ -2311,6 +2414,507 @@ static void init_zz_sad(PictureParentControlSet* pcs, MeContext* me_ctx, uint32_
      }
  }
  
@@ -2322,7 +2260,7 @@ index d395874..15582cc 100644
  /*******************************************
   * performs hierarchical ME for a 64x64 block for every ref frame
   *******************************************/
-@@ -2967,6 +3571,115 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
+@@ -2942,6 +3546,115 @@ static bool me_static_b64_bypass(MeContext* me_ctx, uint32_t l0r0_raw) {
      return true;
  }
  
@@ -2438,7 +2376,7 @@ index d395874..15582cc 100644
  EbErrorType svt_aom_motion_estimation_b64(
      PictureParentControlSet* pcs, // input parameter, Picture Control Set Ptr
      uint32_t                 b64_index, // input parameter, SB Index
-@@ -2998,6 +3711,106 @@ EbErrorType svt_aom_motion_estimation_b64(
+@@ -2973,6 +3686,106 @@ EbErrorType svt_aom_motion_estimation_b64(
      // processed b64, which can drive an out-of-bounds reference fetch in inter prediction
      // (observed as a SIGSEGV in svt_av1_convolve_2d_copy_sr_neon on edge SBs at >=1080p RTC).
      init_me_hme_data(me_ctx);
@@ -2545,7 +2483,7 @@ index d395874..15582cc 100644
      // The list0/ref0 zero-MV SAD is used by both the static-block bypass and the HME zz SAD init.
      const uint32_t l0r0_zz_sad = me_ctx->me_static_b64_th || me_ctx->me_early_exit_th || me_ctx->me_safe_limit_zz_th
          ? get_zz_sad(me_ctx->me_ds_ref_array[0][0].picture_ptr,
-@@ -3027,6 +3840,30 @@ EbErrorType svt_aom_motion_estimation_b64(
+@@ -3002,6 +3815,30 @@ EbErrorType svt_aom_motion_estimation_b64(
              me_prune_ref(me_ctx);
          }
      }
@@ -2577,10 +2515,10 @@ index d395874..15582cc 100644
      if (me_ctx->me_type != ME_MCTF) {
          {
 diff --git a/Source/Lib/Codec/motion_estimation.h b/Source/Lib/Codec/motion_estimation.h
-index 08940b1..b343d05 100644
+index 45debe6af..b4880d595 100644
 --- a/Source/Lib/Codec/motion_estimation.h
 +++ b/Source/Lib/Codec/motion_estimation.h
-@@ -153,6 +153,11 @@ void svt_ext_eight_sad_calculation_32x32_64x64_c(const uint32_t p_sad16x16[16][8
+@@ -152,6 +152,11 @@ void svt_ext_eight_sad_calculation_32x32_64x64_c(const uint32_t p_sad16x16[16][8
  
  // factor to slowdown the ME search region growth to MAX
  uint16_t svt_aom_get_scaled_picture_distance(uint16_t dist);
@@ -2593,7 +2531,7 @@ index 08940b1..b343d05 100644
  #ifdef __cplusplus
  }
 diff --git a/Source/Lib/Codec/packetization_process.c b/Source/Lib/Codec/packetization_process.c
-index e4f83ef..53e9f23 100644
+index 0cb437649..6946ae454 100644
 --- a/Source/Lib/Codec/packetization_process.c
 +++ b/Source/Lib/Codec/packetization_process.c
 @@ -26,6 +26,9 @@
@@ -2606,7 +2544,7 @@ index e4f83ef..53e9f23 100644
  
  #define RDCOST_DBL_WITH_NATIVE_BD_DIST(RM, R, D, BD) RDCOST_DBL((RM), (R), (double)((D) >> (2 * (BD - 8))))
  
-@@ -896,6 +899,9 @@ EbErrorType svt_aom_packetization_kernel_iter(void* context) {
+@@ -895,6 +898,9 @@ EbErrorType svt_aom_packetization_kernel_iter(void* context) {
          svt_release_mutex(enc_ctx->sc_buffer_mutex);
      }
  
@@ -2617,10 +2555,10 @@ index e4f83ef..53e9f23 100644
      svt_post_full_object(rate_control_tasks_wrapper_ptr);
      if (scs->enable_dec_order || (pcs->ppcs->is_ref == true && pcs->ppcs->ref_pic_wrapper)) {
 diff --git a/Source/Lib/Codec/pcs.c b/Source/Lib/Codec/pcs.c
-index aa2371e..a6fd76c 100644
+index 2d28fa2be..d9bcb4ed4 100644
 --- a/Source/Lib/Codec/pcs.c
 +++ b/Source/Lib/Codec/pcs.c
-@@ -1157,7 +1157,9 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
+@@ -1162,7 +1162,9 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
      }
  
      EB_FREE_ARRAY(obj->av1x);
@@ -2630,7 +2568,7 @@ index aa2371e..a6fd76c 100644
      EB_DESTROY_SEMAPHORE(obj->temp_filt_done_semaphore);
      EB_DESTROY_MUTEX(obj->temp_filt_mutex);
      EB_FREE_ARRAY(obj->tile_group_info);
-@@ -1169,7 +1171,9 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
+@@ -1174,7 +1176,9 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
          EB_DELETE(obj->enhanced_downscaled_pic);
      }
      EB_DESTROY_SEMAPHORE(obj->tpl_disp_done_semaphore);
@@ -2640,7 +2578,7 @@ index aa2371e..a6fd76c 100644
      uint16_t tile_cnt = 1; /*obj->tile_row_count * obj->tile_column_count;*/
      EB_DELETE_PTR_ARRAY(obj->tpl_disp_segment_ctrl, tile_cnt);
      if (obj->dg_detector) {
-@@ -1300,7 +1304,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
+@@ -1311,7 +1315,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
  
      EB_MALLOC_ARRAY(object_ptr->me_8x8_cost_variance, object_ptr->b64_total_count);
      // SB noise variance array
@@ -2650,7 +2588,7 @@ index aa2371e..a6fd76c 100644
      EB_CREATE_SEMAPHORE(object_ptr->temp_filt_done_semaphore, 0, 1);
      EB_CREATE_MUTEX(object_ptr->temp_filt_mutex);
      EB_MALLOC_ARRAY(object_ptr->av1_cm, 1);
-@@ -1308,7 +1314,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
+@@ -1319,7 +1325,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
      EB_CREATE_MUTEX(object_ptr->pa_me_done.mutex);
  
      EB_CREATE_SEMAPHORE(object_ptr->tpl_disp_done_semaphore, 0, 1);
@@ -2661,10 +2599,10 @@ index aa2371e..a6fd76c 100644
      EB_MALLOC_ARRAY(object_ptr->tpl_disp_segment_ctrl, 1);
      for (uint32_t tile_idx = 0; tile_idx < 1; tile_idx++) {
 diff --git a/Source/Lib/Codec/pcs.h b/Source/Lib/Codec/pcs.h
-index b96c975..c2d537c 100644
+index 32a3b1f14..381d2e61a 100644
 --- a/Source/Lib/Codec/pcs.h
 +++ b/Source/Lib/Codec/pcs.h
-@@ -898,8 +898,12 @@ typedef struct PictureParentControlSet {
+@@ -935,8 +935,12 @@ typedef struct PictureParentControlSet {
      bool               is_global_motion[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
      WarpedMotionParams global_motion_estimation[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
      int8_t             is_gm_on; //-1 invalid, 1: gm on in one of the ref frames,  0:gm off for all ref frames
@@ -2677,7 +2615,7 @@ index b96c975..c2d537c 100644
      double             ts_duration;
      double             r0;
      // track pictures that are processd in two different TPL groups
-@@ -929,6 +933,11 @@ typedef struct PictureParentControlSet {
+@@ -966,6 +970,11 @@ typedef struct PictureParentControlSet {
      DlfCtrls         dlf_ctrls;
      uint8_t          intra_pred_mode;
      uint8_t          frame_end_cdf_update_mode; // mm-signal: 0: OFF, 1:ON
@@ -2689,7 +2627,7 @@ index b96c975..c2d537c 100644
      //**********************************************************************************************************//
      Av1RpsNode av1_ref_signal;
      bool       has_show_existing;
-@@ -1128,7 +1137,9 @@ typedef struct PictureParentControlSet {
+@@ -1167,7 +1176,9 @@ typedef struct PictureParentControlSet {
      uint8_t     first_frame_in_minigop;
      TplControls tpl_ctrls;
      uint8_t     tpl_is_valid;
@@ -2700,7 +2638,7 @@ index b96c975..c2d537c 100644
      int16_t  enc_dec_segment_row;
      uint16_t tile_group_index;
 diff --git a/Source/Lib/Codec/pd_process.c b/Source/Lib/Codec/pd_process.c
-index 19d6648..e23e458 100644
+index 10967adce..89f2c072f 100644
 --- a/Source/Lib/Codec/pd_process.c
 +++ b/Source/Lib/Codec/pd_process.c
 @@ -33,6 +33,11 @@
@@ -2715,7 +2653,7 @@ index 19d6648..e23e458 100644
  #include "aom_dsp_rtcd.h"
  
  #include "pic_operators.h"
-@@ -4257,6 +4262,170 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
+@@ -4251,6 +4256,170 @@ bool get_similar_ref_brightness(PictureParentControlSet* pcs) {
      return similar_brightness_refs;
  }
  
@@ -2886,7 +2824,7 @@ index 19d6648..e23e458 100644
  static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
      EbObjectWrapper* me_wrapper;
      EbObjectWrapper* out_results_wrapper;
-@@ -4356,6 +4525,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
+@@ -4350,6 +4519,10 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
      // Snapshot the count, pcs can get reset at the last iteration
      const uint32_t me_segments_total_count = pcs->me_segments_total_count;
  
@@ -2897,7 +2835,7 @@ index 19d6648..e23e458 100644
      for (uint32_t segment_index = 0; segment_index < me_segments_total_count; ++segment_index) {
          // Get Empty Results Object
          svt_get_empty_object(ctx->picture_decision_results_output_fifo_ptr, &out_results_wrapper);
-@@ -5148,6 +5321,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
+@@ -5141,6 +5314,27 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
          }
      }
  
@@ -2926,7 +2864,7 @@ index 19d6648..e23e458 100644
          pcs = ctx->mg_pictures_array[pic_i];
          if (svt_aom_is_delayed_intra(pcs)) {
 diff --git a/Source/Lib/Codec/pic_manager_process.c b/Source/Lib/Codec/pic_manager_process.c
-index 8762741..f6cede8 100644
+index 69826e445..5f0c96361 100644
 --- a/Source/Lib/Codec/pic_manager_process.c
 +++ b/Source/Lib/Codec/pic_manager_process.c
 @@ -17,6 +17,15 @@
@@ -2945,7 +2883,7 @@ index 8762741..f6cede8 100644
  #include "reference_object.h"
  #include "pic_demux_results.h"
  #include "pic_manager_queue.h"
-@@ -187,6 +196,64 @@ ReferenceQueueEntry* search_ref_in_ref_queue(EncodeContext* enc_ctx, uint64_t re
+@@ -186,6 +195,64 @@ ReferenceQueueEntry* search_ref_in_ref_queue(EncodeContext* enc_ctx, uint64_t re
      return NULL;
  }
  
@@ -3010,7 +2948,7 @@ index 8762741..f6cede8 100644
  void svt_aom_init_enc_dec_segement(PictureParentControlSet* ppcs) {
      SequenceControlSet* scs                  = ppcs->scs;
      uint8_t             pic_width_in_sb      = (uint8_t)((ppcs->aligned_width + scs->sb_size - 1) / scs->sb_size);
-@@ -429,6 +496,18 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -428,6 +495,18 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              }
          }
  
@@ -3029,7 +2967,7 @@ index 8762741..f6cede8 100644
          // Overlay pics should be NREF
          if (pcs->is_ref) {
              svt_block_on_mutex(enc_ctx->ref_pic_list_mutex);
-@@ -454,7 +533,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -453,7 +532,11 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
              ref_entry->decode_order                  = pcs->decode_order;
              ref_entry->refresh_frame_mask            = pcs->av1_ref_signal.refresh_frame_mask;
              ref_entry->dec_order_of_last_ref         = UINT64_MAX;
@@ -3041,7 +2979,7 @@ index 8762741..f6cede8 100644
  
              CHECK_REPORT_ERROR(
                  (pcs->pred_struct_ptr->pred_struct_entry_count * REF_LIST_MAX_DEPTH < MAX_ELAPSED_IDR_COUNT),
-@@ -571,6 +654,9 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -570,6 +653,9 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          }
  
          bool refs_available = true;
@@ -3051,7 +2989,7 @@ index 8762741..f6cede8 100644
          // For INTER frames, check that all references are available before starting the pic
          if (entry_ppcs->slice_type == B_SLICE) {
              // Snapshot eos
-@@ -592,11 +678,29 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -591,11 +677,29 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
                      : (scs->static_config.rate_control_mode && entry_ppcs->temporal_layer_index == 0 &&
                         !ref_entry->feedback_arrived && !terminating_sequence_flag_received)
                      ? false
@@ -3081,7 +3019,7 @@ index 8762741..f6cede8 100644
          }
  
          // If pic is not available to be started (e.g. refs not available or not in order), exit this pic
-@@ -809,7 +913,9 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -808,7 +912,9 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          svt_memset(child_pcs->ref_pic_r0, 0, sizeof(child_pcs->ref_pic_r0));
          int8_t ref_index = 0;
          if (entry_ppcs->slice_type == B_SLICE) {
@@ -3091,7 +3029,7 @@ index 8762741..f6cede8 100644
              for (REF_FRAME_MINUS1 ref = LAST; ref < ALT + 1; ref++) {
                  // hardcode the reference for the overlay frame
                  uint64_t ref_poc = entry_ppcs->is_overlay ? entry_ppcs->picture_number
-@@ -823,9 +929,13 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -822,9 +928,13 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
                  CHECK_REPORT_ERROR((ref_entry), enc_ctx->app_callback_ptr, EB_ENC_PM_ERROR10);
  
                  if (entry_ppcs->frame_end_cdf_update_mode) {
@@ -3105,7 +3043,7 @@ index 8762741..f6cede8 100644
  
                          // Note the ref_index (used for primary ref frame) is stored as a REF_FRAME_MINUS1 type, rather than the
                          // LAST_FRAME type used elsewhere in the encoder
-@@ -905,6 +1015,25 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
+@@ -904,6 +1014,25 @@ EbErrorType svt_aom_picture_manager_kernel_iter(void* context) {
          RateControlTasks* rc_tasks = (RateControlTasks*)out_results_wrapper->object_ptr;
          rc_tasks->pcs_wrapper      = child_pcs->c_pcs_wrapper_ptr;
          rc_tasks->task_type        = RC_INPUT;
@@ -3132,7 +3070,7 @@ index 8762741..f6cede8 100644
          // Post the Full Results Object
          svt_post_full_object(out_results_wrapper);
 diff --git a/Source/Lib/Codec/rd_cost.c b/Source/Lib/Codec/rd_cost.c
-index 8d8cb6e..5a1d21a 100644
+index 5cba2f252..89fd2d50e 100644
 --- a/Source/Lib/Codec/rd_cost.c
 +++ b/Source/Lib/Codec/rd_cost.c
 @@ -340,6 +340,95 @@ static NOINLINE TARGET_AVX512 int32_t cost_coeffs_mid_raster_2d(const int16_t* c
@@ -3252,7 +3190,7 @@ index 8d8cb6e..5a1d21a 100644
          (void)iscan;
          (void)height;
 diff --git a/Source/Lib/Codec/rest_process.c b/Source/Lib/Codec/rest_process.c
-index 068a6da..9477f50 100644
+index 068a6daf3..9477f5081 100644
 --- a/Source/Lib/Codec/rest_process.c
 +++ b/Source/Lib/Codec/rest_process.c
 @@ -22,6 +22,9 @@
@@ -3276,7 +3214,7 @@ index 068a6da..9477f50 100644
          for (int tile_row_idx = 0; tile_row_idx < tile_rows; tile_row_idx++) {
              for (int tile_col_idx = 0; tile_col_idx < tile_cols; tile_col_idx++) {
 diff --git a/Source/Lib/Codec/src_ops_process.c b/Source/Lib/Codec/src_ops_process.c
-index 0392422..fcf93e1 100644
+index 8a6a4cc36..725d4cfb5 100644
 --- a/Source/Lib/Codec/src_ops_process.c
 +++ b/Source/Lib/Codec/src_ops_process.c
 @@ -584,6 +584,10 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
@@ -3290,7 +3228,7 @@ index 0392422..fcf93e1 100644
  
      MacroblockPlane mb_plane;
      mb_plane.quant_qtx       = scs->enc_ctx->quants_8bit.y_quant[qIndex];
-@@ -1190,6 +1194,12 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
+@@ -1179,6 +1183,12 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
          uint16_t eob = 0;
  
          get_quantize_error(&mb_plane, coeff, qcoeff, dqcoeff, tx_size, pf_shape, &eob, &recon_error, &sse);
@@ -3303,7 +3241,7 @@ index 0392422..fcf93e1 100644
  #if CONFIG_ENABLE_TPL_HQ
          int64_t rate_cost = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
  #else
-@@ -1252,6 +1262,12 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
+@@ -1241,6 +1251,12 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
          // Motion flow dependency dispenser.
          result_model_store(pcs, &tpl_stats, mb_origin_x, mb_origin_y, size);
      }
@@ -3316,7 +3254,7 @@ index 0392422..fcf93e1 100644
  }
  #endif // CONFIG_ENABLE_TPL
  
-@@ -1285,6 +1301,17 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+@@ -1274,6 +1290,17 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
  
          // The entire picture is provided by the MDC process, so
          //   no logic is necessary to clear input dependencies.
@@ -3334,7 +3272,7 @@ index 0392422..fcf93e1 100644
          for (uint32_t row_index = 0; row_index < segmentPtr->segment_row_count; ++row_index) {
              segmentPtr->row_array[row_index].current_seg_index = segmentPtr->row_array[row_index].starting_seg_index;
          }
-@@ -1294,14 +1321,22 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+@@ -1283,14 +1310,22 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
          taskPtr->input_type = TPL_TASKS_CONTINUE;
          ++segmentPtr->row_array[0].current_seg_index;
          continue_processing_flag = true;
@@ -3357,7 +3295,7 @@ index 0392422..fcf93e1 100644
          break;
  
      case TPL_TASKS_CONTINUE:
-@@ -1315,6 +1350,15 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+@@ -1304,6 +1339,15 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
  
          // Right Neighbor
          if (segment_index < segmentPtr->row_array[row_segment_index].ending_seg_index) {
@@ -3373,7 +3311,7 @@ index 0392422..fcf93e1 100644
              svt_block_on_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
  
              --segmentPtr->dep_map.dependency_map[right_segment_index];
-@@ -1327,11 +1371,24 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+@@ -1316,11 +1360,24 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
              }
  
              svt_release_mutex(segmentPtr->row_array[row_segment_index].assignment_mutex);
@@ -3398,7 +3336,7 @@ index 0392422..fcf93e1 100644
              svt_block_on_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
  
              --segmentPtr->dep_map.dependency_map[bottom_left_segment_index];
-@@ -1346,6 +1403,7 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
+@@ -1335,6 +1392,7 @@ static bool assign_tpl_segments(EncDecSegments* segmentPtr, uint16_t* segmentInO
                  }
              }
              svt_release_mutex(segmentPtr->row_array[row_segment_index + 1].assignment_mutex);
@@ -3406,7 +3344,7 @@ index 0392422..fcf93e1 100644
          }
  
          if (feedback_row_index > 0) {
-@@ -1950,6 +2008,11 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
+@@ -1938,6 +1996,11 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
              }
              // tpl_stats now belongs to this picture, not the pooled object's previous tenant
              pcs->tpl_group[frame_idx]->pa_me_data->tpl_stats_valid = true;
@@ -3418,7 +3356,7 @@ index 0392422..fcf93e1 100644
  
              tpl_on = pcs->tpl_valid_pic[frame_idx];
              if (tpl_on) {
-@@ -1986,6 +2049,23 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
+@@ -1974,6 +2037,23 @@ static EbErrorType tpl_mc_flow(EncodeContext* enc_ctx, SequenceControlSet* scs,
          }
  
          // synthesizer
@@ -3442,7 +3380,7 @@ index 0392422..fcf93e1 100644
          for (int32_t frame_idx = frames_in_sw - 1; frame_idx >= 0; frame_idx--) {
              tpl_on = pcs->tpl_valid_pic[frame_idx];
              if (tpl_on) {
-@@ -2168,11 +2248,18 @@ EbErrorType svt_aom_tpl_disp_kernel_iter(void* context) {
+@@ -2156,11 +2236,18 @@ EbErrorType svt_aom_tpl_disp_kernel_iter(void* context) {
              }
          }
  
@@ -3462,7 +3400,7 @@ index 0392422..fcf93e1 100644
              svt_post_semaphore(pcs->tpl_disp_done_semaphore);
          }
 diff --git a/Source/Lib/Codec/svt_threads.c b/Source/Lib/Codec/svt_threads.c
-index 17470d4..68d41b3 100644
+index 17470d421..68d41b37c 100644
 --- a/Source/Lib/Codec/svt_threads.c
 +++ b/Source/Lib/Codec/svt_threads.c
 @@ -111,6 +111,21 @@ static void* svt_thread_trampoline(void* p) {
@@ -3488,7 +3426,7 @@ index 17470d4..68d41b3 100644
          // syscall(SYS_gettid) instead of gettid(): gettid() needs glibc 2.30+
          // (Aug 2019); the raw syscall works on older glibc and musl too.
 diff --git a/Source/Lib/Codec/sys_resource_manager.c b/Source/Lib/Codec/sys_resource_manager.c
-index feb6322..2f45935 100644
+index feb632289..2f45935ba 100644
 --- a/Source/Lib/Codec/sys_resource_manager.c
 +++ b/Source/Lib/Codec/sys_resource_manager.c
 @@ -259,6 +259,31 @@ static EbErrorType svt_muxing_queue_ctor(EbMuxingQueue* queue_ptr, uint32_t obje
@@ -3536,7 +3474,7 @@ index feb6322..2f45935 100644
          svt_circular_buffer_pop_front(queue_ptr->object_queue, (void**)&wrapper_ptr);
  
 diff --git a/Source/Lib/Codec/sys_resource_manager.h b/Source/Lib/Codec/sys_resource_manager.h
-index cad082d..fcbeec3 100644
+index cad082d50..fcbeec310 100644
 --- a/Source/Lib/Codec/sys_resource_manager.h
 +++ b/Source/Lib/Codec/sys_resource_manager.h
 @@ -56,6 +56,10 @@ typedef struct EbObjectWrapper {
@@ -3561,7 +3499,7 @@ index cad082d..fcbeec3 100644
      bool  single_thread_mode; // bypass semaphores/mutexes at lp=1
      void* st_dispatcher; // SvtKernelDispatcher* for pumping when pool is empty
 diff --git a/Source/Lib/Globals/enc_handle.c b/Source/Lib/Globals/enc_handle.c
-index 342fb13..4950363 100644
+index 5464756b2..df470b1b3 100644
 --- a/Source/Lib/Globals/enc_handle.c
 +++ b/Source/Lib/Globals/enc_handle.c
 @@ -33,6 +33,10 @@

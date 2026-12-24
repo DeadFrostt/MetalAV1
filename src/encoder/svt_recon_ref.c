@@ -282,7 +282,7 @@ void mav1_ref_intra_edge_prep(uint16_t* above, uint16_t* left, int corner, int a
 
 /* ---- RDOQ context kernel (TX_CLASS_2D contexts of the first rows of a transform block) ---- */
 
-/* Declared in aom_dsp_rtcd.h under METALAV1_ENABLE, which is only defined inside the SVT-AV1 build. */
+/* Declared in SVT-AV1's aom_dsp_rtcd.h (upstream main provides the NEON kernel unconditionally). */
 void svt_av1_get_nz_map_contexts_2d_rows_neon(const uint8_t* const levels, const TxSize tx_size, const int32_t rows,
                                               int8_t* const coeff_contexts);
 
