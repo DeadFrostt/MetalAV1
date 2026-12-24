@@ -37,7 +37,21 @@ def knobs(t, func, mode):
 t = knobs(t, "static void set_block_based_depth_refinement_controls", "scs->static_config.enc_mode")
 t = knobs(t, "void set_partition_ctrls(const PictureControlSet* pcs, PartitionCtrls* ctrls", "pcs->enc_mode")
 t = knobs(t, "void svt_aom_sig_deriv_enc_dec_common(", "enc_mode")
+t = t.replace("AB_LEVEL(", "preset_level(pcs, pd_pass, ")
 assert "AB_KNOB" not in t
+i = t.index("void svt_aom_sig_deriv_enc_dec_default(")
+t = t[:i] + """// search level of one tool in the second pass; id + 1 applies to all frames but the base layer
+static int preset_level(const PictureControlSet* pcs, PdPass pd_pass, int level, int id) {
+    if (pd_pass == PD_PASS_0) {
+        return level;
+    }
+    if (pcs->temporal_layer_index) {
+        level = svt_av2_preset_knob(pcs->enc_mode, id + 1, level);
+    }
+    return svt_av2_preset_knob(pcs->enc_mode, id, level);
+}
+
+""" + t[i:]
 tab = {n: {int(a): int(b) for a, b in (x.split(":") for x in spec[str(n)].split(",") if x)} for n in nums}
 rows = "".join("    {" + ", ".join(str(tab[n].get(s["id"], 5)) for s in sites) + "}, // M" + str(n) + "\n" for n in nums)
 kn = "".join(f"    {{{n}, {i}, {v}}},\n" for n in nums for i, v in sorted(tab[n].items()) if i >= 900)

@@ -54,6 +54,10 @@ t = t.replace("#define DEFAULT -1\n", """#define DEFAULT -1
 extern short         svt_ab_tab[1024];
 extern unsigned char svt_ab_hit[1024];
 #define AB_MODE(m, id) (svt_ab_hit[id] = 1, svt_ab_tab[id] == 9999 ? (int)(m) : (int)svt_ab_tab[id])
+#define AB_LEVEL(v, id)                                                                             \\
+    (pd_pass == PD_PASS_1 && svt_ab_tab[id] != 9999                                                 \\
+         ? svt_ab_tab[id]                                                                           \\
+         : pd_pass == PD_PASS_1 && pcs->temporal_layer_index && svt_ab_tab[(id) + 1] != 9999 ? svt_ab_tab[(id) + 1] : (v))
 #define AB_KNOB(field, id) ((field) = svt_ab_tab[id] == 9999 ? (field) : svt_ab_tab[id])
 """, 1)
 open(hdr, "w").write(t)
@@ -81,6 +85,19 @@ t = t[:i] + "    if (pcs && partition_level && partition_level < 8) {  // second
     ["H_vs_V_split_rate_th", "dist_exit_th", "rate_exit_th", "part_rate_vs_none_rate_th", "current_depth_split_cost_th",
      "parent_depth_split_cost_th", "bslice_4xN_level", "part_rate_vs_none_rate_th_tip", "current_depth_early_exit_th",
      "parent_depth_early_exit_th", "skip_breakout"], 920) + "    }\n" + t[i:]
+# Numbers 940 and up set the search level of one tool in the second pass: even for all frames, odd for frames other than base
+LEVELS = ["nic_level", "txt_level", "inter_ist_level", "cctx_level", "interpolation_search_level", "cfl_level", "mhccp_level",
+          "cwp_level", "bawp_level", "mrls_level", "dip_level", "fsc_level", "flex_mv_level", "jmvd_level",
+          "comp_mv_search_level", "amvd_level", "inter_compound_mode", "inter_intra_level", "md_me_refinement_level",
+          "md_pme_level", "dist_based_ref_pruning", "rate_est_level", "mds0_level", "intra_level", "wm_level",
+          "dist_based_ang_intra_level"]
+i = t.index("void svt_aom_sig_deriv_enc_dec_default(")
+j = t.index("\n}\n", i)
+body = t[i:j]
+for n, f in enumerate(LEVELS):
+    body, k = re.subn(rf"(?<!\w)pcs->{f}\b(?! *=)", f"AB_LEVEL(pcs->{f}, {940 + 2 * n})", body)
+    assert k, f
+t = t[:i] + body + t[j:]
 open(path, "w").write(t)
 with open(path, "a") as f:
     f.write("""
