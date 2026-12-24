@@ -14,6 +14,7 @@ ap.add_argument("--skip", default="", help="comma separated functions to leave i
 args = ap.parse_args()
 lib, here = f"{args.source}/Source/Lib", os.path.dirname(os.path.abspath(__file__))
 DIRS = ["ASM_SSE2", "ASM_SSSE3", "ASM_SSE4_1", "ASM_AVX2"]
+NATIVE = {"av2_highbd_quantize_fp": "av2_highbd_quantize_fp_neon"}  # written by hand, faster than the converted code
 usable = set(open(f"{here}/arm_shim/usable.txt").read().split())  # does not need Intel assembly
 skip = set(args.skip.split(","))
 total = 0
@@ -48,8 +49,9 @@ for name in ("common_dsp_rtcd.c", "aom_dsp_rtcd.c"):
         n, c = m[1], m[2].strip()
         if n not in x86 or n in skip:
             return m[0]
-        decl.append(f"extern __typeof__({c}) {x86[n]};")
-        return f"SET_NEON({n}, {c}, {x86[n]});"
+        best = NATIVE.get(n, x86[n])
+        decl.append(f"extern __typeof__({c}) {best};")
+        return f"SET_NEON({n}, {c}, {best});"
 
     part = re.sub(r"SET_ONLY_C\(\s*(\w+),([^;]*)\);", fill, part)
     t = t[:a1] + part + t[end:]
@@ -68,7 +70,7 @@ with open(f"{lib}/ASM_SIMDE/stubs.c", "w") as f:  # Intel assembly that only unu
 open(f"{lib}/ASM_SIMDE/CMakeLists.txt", "w").write(f"""# Intel intrinsic files compiled for Arm through SIMDe
 file(GLOB simde_src {" ".join("${PROJECT_SOURCE_DIR}/Source/Lib/" + d + "/*.c" for d in DIRS)})
 remove_definitions(-DARCH_AARCH64=1)
-add_library(ASM_SIMDE STATIC ${{simde_src}} stubs.c)
+add_library(ASM_SIMDE STATIC ${{simde_src}} stubs.c quantize_fp_neon.c)
 target_compile_definitions(ASM_SIMDE PRIVATE ARCH_X86_64=1 SIMDE_ENABLE_NATIVE_ALIASES)
 target_compile_options(ASM_SIMDE PRIVATE -w -flax-vector-conversions -ffunction-sections)
 target_include_directories(ASM_SIMDE BEFORE PRIVATE
