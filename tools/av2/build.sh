@@ -9,7 +9,7 @@ fetch() { # NAME URL COMMIT
 }
 if [ ! -f svt-av2/.ready ]; then
     fetch svt-av2 https://github.com/AOMediaCodec/SVT-AV2 e313563dac3f7d150bec73c85f09b5362fa8c730
-    git -C svt-av2 apply "$here/../../patches/svt-av2/0001-unlock-presets-m6-m12.patch"
+    git -C svt-av2 apply "$here/../../patches/svt-av2/"*.patch
     python3 "$here/make_presets.py" svt-av2 "$here/presets.json"
     case $(uname -m) in arm64 | aarch64)
         fetch simde https://github.com/simd-everywhere/simde 587e10c1bffef68b7d8691f8d35f1dbb7bb2568c

@@ -1,0 +1,237 @@
+diff --git a/Source/App/app_config.c b/Source/App/app_config.c
+index bf7f567..a03b20d 100644
+--- a/Source/App/app_config.c
++++ b/Source/App/app_config.c
+@@ -1161,13 +1161,13 @@ ConfigDescription config_entry_specific[] = {
+      "Set screen content detection level, default is 2 [0: off, 1: on, 2: content adaptive (anti-alias aware)]"},
+ #if CONFIG_ENABLE_FILM_GRAIN
+     // Annex A parameters
+-    {FILM_GRAIN_TOKEN, "Film grain synthesis, not supported yet, default is 0 [0]"},
++    {FILM_GRAIN_TOKEN, "Film grain synthesis, strength of the grain that is modelled, default is 0 [0-50]"},
+ 
+     {FILM_GRAIN_DENOISE_APPLY_TOKEN,
+      "Apply denoising when film grain is ON, default is 0 [0: no denoising, film grain data is "
+      "still in frame header, 1: level of denoising is set by the film-grain parameter]"},
+ 
+-    {FGS_TABLE_TOKEN, "Film grain model table path, not supported yet"},
++    {FGS_TABLE_TOKEN, "Film grain model table path"},
+ #endif
+ 
+     // --- start: SWITCH_FRAME SUPPORT
+@@ -1235,7 +1235,7 @@ ConfigDescription config_entry_psychovisual[] = {
+     {QP_SCALE_COMPRESS_STRENGTH_TOKEN, "QP scale compress strength, default is 0 [0-3]"},
+     // Adaptive film grain
+     {ADAPTIVE_FILM_GRAIN_TOKEN,
+-     "Adapts film grain blocksize based on video resolution (film grain is not supported yet), default is 1 [0-1]"},
++     "Adapts film grain blocksize based on video resolution, default is 1 [0-1]"},
+     // Max TX size
+     {MAX_TX_SIZE_TOKEN, "Limits the allowed transform sizes, not supported yet, default is 64 [64]"},
+     //AC-Bias
+diff --git a/Source/Lib/Codec/avm_bitstream.c b/Source/Lib/Codec/avm_bitstream.c
+index 34e054f..9438cec 100644
+--- a/Source/Lib/Codec/avm_bitstream.c
++++ b/Source/Lib/Codec/avm_bitstream.c
+@@ -1880,19 +1880,13 @@ static AVM_INLINE void write_frame_interp_filter(InterpFilter filter, struct avm
+ }
+ 
+ static AVM_INLINE void encode_film_grain(const AV2_COMMON* const cm, struct avm_write_bit_buffer* wb) {
+-    UNUSED(cm);
+-    UNUSED(wb);
+-    assert(0 && "film grain not supported");
+-    //const avm_film_grain_t* const pars = &cm->cur_frame->film_grain_params;
+-    //if (cm->seq_params.single_picture_header_flag) {
+-    //    assert(pars->apply_grain);
+-    //} else {
+-    //    avm_wb_write_bit(wb, pars->apply_grain);
+-    //}
+-    //if (pars->apply_grain) {
+-    //    avm_wb_write_literal(wb, cm->fgm_id, FGM_ID_BITS);
+-    //    avm_wb_write_literal(wb, pars->random_seed, 16);
+-    //}
++    if (!cm->seq_params.single_picture_header_flag) {
++        avm_wb_write_bit(wb, cm->apply_grain);
++    }
++    if (cm->apply_grain) {
++        avm_wb_write_literal(wb, 0 /* fgm_id, see write_film_grain_model_obu() */, FGM_ID_BITS);
++        avm_wb_write_literal(wb, cm->grain_seed, 16);
++    }
+ }
+ 
+ static AVM_INLINE void write_show_existing_frame(AV2_COMMON* const cm, struct avm_write_bit_buffer* wb) {
+@@ -2758,6 +2752,114 @@ static uint32_t write_tilegroup_header(AV2_COMMON* cm, ObuType obu_type, struct
+ //     struct avm_write_bit_buffer* saved_wb, uint8_t* const dst,
+ //     int num_tilegroups, int start_tile_idx, int end_tile_idx);
+ 
++static int grain_ceil_log2(int n) {
++    int bits = 0;
++    while ((1 << bits) < n) {
++        bits++;
++    }
++    return bits;
++}
++
++static void write_grain_ar_coeffs(struct avm_write_bit_buffer* wb, const int32_t* coeffs, int num) {
++    int max = -1, min = 0;
++    for (int i = 0; i < num; i++) {
++        max = AOMMAX(max, coeffs[i]);
++        min = AOMMIN(min, coeffs[i]);
++    }
++    const int bits = AOMMAX(5, grain_ceil_log2(AOMMAX(max + 1, -min)) + 1);
++    avm_wb_write_literal(wb, bits - 5, 2);
++    for (int i = 0; i < num; i++) {
++        avm_wb_write_literal(wb, coeffs[i] + (1 << (bits - 1)), bits);
++    }
++}
++
++/*
++ * Film grain model OBU, the syntax of write_fgm_obu() in avm/av2/encoder/bitstream_fgm.c.
++ * Every frame with grain is preceded by its own model with id 0: frames are packed out of order here, so
++ * one frame can not rely on the model of another.
++ */
++static size_t write_film_grain_model_obu(const SequenceHeader* seq, const AomFilmGrain* fg, uint8_t* const data) {
++    const uint32_t              header_size = write_obu_header_avm(OBU_FILM_GRAIN_MODEL, 0, 0, data);
++    struct avm_write_bit_buffer wb          = {data + header_size, 0};
++    const int                   channels    = seq->monochrome ? 1 : 3;
++    int                         num[3]      = {fg->num_y_points, fg->num_cb_points, fg->num_cr_points};
++    const int32_t(*points[3])[2]            = {fg->scaling_points_y, fg->scaling_points_cb, fg->scaling_points_cr};
++    static const int32_t no_grain[1][2]     = {{0, 0}};
++    if (seq->subsampling_x && seq->subsampling_y) { // 4:2:0 has grain in both chroma planes or in none
++        for (int c = 1; c < channels; c++) {
++            if (!num[c] && num[3 - c]) {
++                num[c]    = 1;
++                points[c] = no_grain;
++            }
++        }
++    }
++
++    avm_wb_write_literal(&wb, 1 << 0 /* fgm_id */, MAX_FGM_NUM);
++    avm_wb_write_uvlc(&wb, seq->monochrome ? CHROMA_FORMAT_400
++                          : seq->subsampling_x ? (seq->subsampling_y ? CHROMA_FORMAT_420 : CHROMA_FORMAT_422)
++                                               : CHROMA_FORMAT_444);
++    if (channels > 1) {
++        avm_wb_write_bit(&wb, 0); // fgm_scale_from_channel0_flag
++    }
++    for (int c = 0; c < channels; c++) {
++        avm_wb_write_literal(&wb, num[c], 4);
++        if (!num[c]) {
++            continue;
++        }
++        int max_x = 0, max_y = 0;
++        for (int i = 0; i < num[c]; i++) {
++            max_x = AOMMAX(max_x, points[c][i][0]);
++            max_y = AOMMAX(max_y, points[c][i][1]);
++        }
++        const int bits_x = AOMMAX(1, grain_ceil_log2(max_x + 1));
++        const int bits_y = AOMMAX(5, grain_ceil_log2(max_y + 1));
++        avm_wb_write_literal(&wb, bits_x - 1, 3);
++        avm_wb_write_literal(&wb, bits_y - 5, 2);
++        for (int i = 0; i < num[c]; i++) {
++            avm_wb_write_literal(&wb, points[c][i][0] - (i ? points[c][i - 1][0] : 0), bits_x);
++            avm_wb_write_literal(&wb, points[c][i][1], bits_y);
++        }
++    }
++    avm_wb_write_literal(&wb, fg->scaling_shift - 8, 2);
++    avm_wb_write_literal(&wb, fg->ar_coeff_lag, 2);
++    const int num_luma = 2 * fg->ar_coeff_lag * (fg->ar_coeff_lag + 1), num_chroma = num_luma + (num[0] > 0);
++    if (num[0]) {
++        write_grain_ar_coeffs(&wb, fg->ar_coeffs_y, num_luma);
++    }
++    if (channels > 1 && num[1]) {
++        write_grain_ar_coeffs(&wb, fg->ar_coeffs_cb, num_chroma);
++    }
++    if (channels > 1 && num[2]) {
++        write_grain_ar_coeffs(&wb, fg->ar_coeffs_cr, num_chroma);
++    }
++    avm_wb_write_literal(&wb, fg->ar_coeff_shift - 6, 2);
++    avm_wb_write_literal(&wb, fg->grain_scale_shift, 2);
++    if (channels > 1 && num[1]) {
++        avm_wb_write_literal(&wb, fg->cb_mult, 8);
++        avm_wb_write_literal(&wb, fg->cb_luma_mult, 8);
++        avm_wb_write_literal(&wb, fg->cb_offset, 9);
++    }
++    if (channels > 1 && num[2]) {
++        avm_wb_write_literal(&wb, fg->cr_mult, 8);
++        avm_wb_write_literal(&wb, fg->cr_luma_mult, 8);
++        avm_wb_write_literal(&wb, fg->cr_offset, 9);
++    }
++    avm_wb_write_bit(&wb, fg->overlap_flag);
++    avm_wb_write_bit(&wb, fg->clip_to_restricted_range);
++    if (fg->clip_to_restricted_range) {
++        avm_wb_write_bit(&wb, 0); // mc_identity
++    }
++    avm_wb_write_bit(&wb, 1); // grain blocks of 32x32 luma samples
++    av2_add_trailing_bits(&wb);
++
++    const uint32_t payload_size = avm_wb_bytes_written(&wb);
++    const size_t   length_size  = obu_mem_move_avm(header_size, payload_size, data);
++    if (write_uleb_obu_size_avm(header_size, payload_size, data) != SVT_AOM_CODEC_OK) {
++        return 0;
++    }
++    return header_size + payload_size + length_size;
++}
++
+ /*
+  * svt_avm_write_frame_obu — AVM tile-group OBU for key and inter frames.
+  *
+@@ -2804,6 +2906,19 @@ SvtErrorType svt_avm_write_frame_obu(Bitstream* bitstream_ptr, PictureControlSet
+         ppcs->av2_cm->derive_sef_order_hint = 1;
+     }
+ 
++    const AomFilmGrain* const grain  = &frm_hdr->film_grain_params;
++    AV2_COMMON* const         av2_cm = ppcs->av2_cm;
++    av2_cm->apply_grain              = av2_cm->seq_params.film_grain_params_present && grain->apply_grain;
++    av2_cm->grain_seed               = grain->random_seed;
++    if (av2_cm->apply_grain && (show_existing || av2_cm->immediate_output_picture || av2_cm->implicit_output_picture)) {
++        const size_t model_size = write_film_grain_model_obu(&av2_cm->seq_params, grain, data);
++        if (!model_size) {
++            return SVT_ErrorBadParameter;
++        }
++        data += model_size;
++        output_bitstream_ptr->buffer_av1 = data;
++    }
++
+     const uint32_t obu_header_size = write_obu_header_avm(obu_type, 0, ppcs->av2_cm->mlayer_id, data);
+     size_t         curr_data_size  = obu_header_size;
+ 
+diff --git a/Source/Lib/Codec/avm_compat/av2/common/av2_common_int.h b/Source/Lib/Codec/avm_compat/av2/common/av2_common_int.h
+index 4029fc0..171a9be 100644
+--- a/Source/Lib/Codec/avm_compat/av2/common/av2_common_int.h
++++ b/Source/Lib/Codec/avm_compat/av2/common/av2_common_int.h
+@@ -2535,6 +2535,10 @@ typedef struct RdMultCtrls {
+ } RdMultCtrls;
+ 
+ typedef struct AV2Common {
++  /*! Film grain of the frame that is being written. */
++  int apply_grain;
++  uint16_t grain_seed;
++
+ #if CONFIG_THROUGHPUT_ANALYSIS
+   /*!
+    * Symbol stats.
+diff --git a/Source/Lib/Codec/resource_coordination_process.c b/Source/Lib/Codec/resource_coordination_process.c
+index 26aa332..ed9f9c8 100644
+--- a/Source/Lib/Codec/resource_coordination_process.c
++++ b/Source/Lib/Codec/resource_coordination_process.c
+@@ -807,6 +807,7 @@ void av2_fill_sequence_header_defaults(SequenceHeader* p, SequenceControlSet* sc
+     }
+ 
+     p->enable_tip             = scs->tip_ctrls.enabled;
++    p->film_grain_params_present = scs->static_config.film_grain_denoise_strength > 0 || scs->static_config.fgs_table;
+     p->enable_tip_hole_fill   = scs->tip_ctrls.hole_fill;
+     p->enable_refinemv        = scs->refinemv_ctrls.enabled;
+     p->enable_opfl_refine     = scs->opfl_ctrls.refine;
+diff --git a/Source/Lib/Globals/enc_settings.c b/Source/Lib/Globals/enc_settings.c
+index 0969533..19e666e 100644
+--- a/Source/Lib/Globals/enc_settings.c
++++ b/Source/Lib/Globals/enc_settings.c
+@@ -938,10 +938,6 @@ SvtErrorType svt_av2_verify_settings(SequenceControlSet* scs) {
+         SVT_ERROR("Lossless coding is not supported yet in SVT-AV2\n");
+         return_error = SVT_ErrorBadParameter;
+     }
+-    if (config->film_grain_denoise_strength > 0 || config->fgs_table) {
+-        SVT_ERROR("Film grain synthesis is not supported yet in SVT-AV2\n");
+-        return_error = SVT_ErrorBadParameter;
+-    }
+     if (config->enable_overlays) {
+         SVT_ERROR("Overlay frames are not supported yet in SVT-AV2\n");
+         return_error = SVT_ErrorBadParameter;
