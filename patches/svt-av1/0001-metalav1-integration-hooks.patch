@@ -115,43 +115,6 @@ index 000000000..979e6af92
 +    pointer += (size_t)count128 * 4;
 +    for (i = 0; i < count32; ++i) pointer[i] = value;
 +}
-diff --git a/Source/Lib/ASM_NEON/mem_neon.c b/Source/Lib/ASM_NEON/mem_neon.c
-index 648b4858c..0d8db0536 100644
---- a/Source/Lib/ASM_NEON/mem_neon.c
-+++ b/Source/Lib/ASM_NEON/mem_neon.c
-@@ -10,6 +10,7 @@
- */
- 
- #include <arm_neon.h>
-+#include <string.h>
- 
- #include "common_dsp_rtcd.h"
- 
-@@ -122,6 +123,13 @@ void svt_av1_copy_wxh_16bit_neon(uint16_t* src, uint32_t src_stride, uint16_t* d
- }
- 
- void svt_memcpy_neon(void* dst_ptr, void const* src_ptr, size_t size) {
-+#ifdef __APPLE__
-+    // Apple's libc memcpy/memset are tuned for the 128-byte cache lines and wide
-+    // loads/stores of Apple Silicon; this 32-byte loop is slower for the many
-+    // small/medium edge and neighbour copies reached through the RTCD pointer.
-+    memcpy(dst_ptr, src_ptr, size);
-+    return;
-+#endif
-     const uint8_t* src = src_ptr;
-     uint8_t*       dst = dst_ptr;
-     size_t         i   = 0;
-@@ -148,6 +156,10 @@ void svt_memcpy_neon(void* dst_ptr, void const* src_ptr, size_t size) {
- }
- 
- void svt_memset_neon(void* dst_ptr, int c, size_t size) {
-+#ifdef __APPLE__
-+    memset(dst_ptr, c, size);
-+    return;
-+#endif
-     uint8_t* dst = dst_ptr;
-     size_t   i   = 0;
- 
 diff --git a/Source/Lib/ASM_NEON_DOTPROD/CMakeLists.txt b/Source/Lib/ASM_NEON_DOTPROD/CMakeLists.txt
 index 823696d8d..4f54ec599 100644
 --- a/Source/Lib/ASM_NEON_DOTPROD/CMakeLists.txt
