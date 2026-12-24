@@ -162,6 +162,12 @@ if(METALAV1_BUILD_ENCODER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/SV
     set(BUILD_TESTING OFF CACHE BOOL "Disable upstream SVT-AV1 tests" FORCE)
     set(SVT_AV1_LTO ON CACHE BOOL "Enable Apple Clang ThinLTO for honest peak baseline & MetalAV1" FORCE)
     set(BUILD_APPS ON CACHE BOOL "Build SvtAv1EncApp" FORCE)
+    # SVT-AV1's own CMake only adds -march=<flavor> to its SIMD sources; without an explicit
+    # -mcpu the scalar library/RTCD code is built for generic armv8-a (no M4 scheduling and no
+    # LSE atomics on the M4's 128-byte lines). Propagate to the subdirectory's targets.
+    add_compile_options(
+        "$<$<CONFIG:Release>:-mcpu=native>"
+        "$<$<CONFIG:RelWithDebInfo>:-mcpu=native>")
     add_subdirectory(third_party/SVT-AV1)
 
     # Ensure C++ stdlib is linked into SvtAv1EncApp since metalav1_core uses C++20/ObjC++
@@ -229,6 +235,10 @@ if(METALAV1_ENABLE_TESTS)
         target_link_libraries(metalav1_rdoq_ctx_tests PRIVATE metalav1_core metalav1_svt_ref)
         target_compile_options(metalav1_rdoq_ctx_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
         add_test(NAME metalav1_rdoq_ctx_exact COMMAND metalav1_rdoq_ctx_tests)
+        add_executable(metalav1_neon_arm_tests tests/test_neon_arm.cpp)
+        target_link_libraries(metalav1_neon_arm_tests PRIVATE metalav1_core metalav1_svt_ref)
+        target_compile_options(metalav1_neon_arm_tests PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
+        add_test(NAME metalav1_neon_arm_exact COMMAND metalav1_neon_arm_tests)
         add_test(NAME metalav1_exact_me_encode
                  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_exact_me.sh" "$<TARGET_FILE_DIR:metalav1_sad_loop_tests>/metalav1_enc")
         set_tests_properties(metalav1_exact_me_encode PROPERTIES SKIP_RETURN_CODE 77)

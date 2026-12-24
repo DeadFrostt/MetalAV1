@@ -51,3 +51,23 @@ int mav1_ref_nz_ctx_2d_rows(const uint8_t* levels_wxh, int tx_size, int rows, in
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* ---- Arm DotProd / NEON kernel comparisons (neon audit) ---- */
+int mav1_ref_sad_dotprod(const uint8_t* src, int src_stride, const uint8_t* ref, int ref_stride, int width,
+                         int height, uint32_t* out_c, uint32_t* out_dotprod);
+int mav1_ref_sadx4d_dotprod(const uint8_t* src, int src_stride, const uint8_t* const refs[4], int ref_stride,
+                            int width, int height, uint32_t out_c[4], uint32_t out_dotprod[4]);
+int mav1_ref_compute_stats_dotprod(int wiener_win, const uint8_t* dgd, const uint8_t* src, int h_start, int h_end,
+                                   int v_start, int v_end, int dgd_stride, int src_stride, int64_t* M_c,
+                                   int64_t* H_c, int64_t* M_dp, int64_t* H_dp);
+int mav1_ref_compute_mean_dotprod(uint8_t* block, int stride, int width, int height, uint64_t out[2]);
+int mav1_ref_initbuf_dotprod(uint32_t count128, uint32_t count32, uint32_t value);
+int mav1_ref_mem_compare(int size, int value, int mode);
+int mav1_ref_nxm_sad_dotprod(const uint8_t* src, int src_stride, const uint8_t* ref, int ref_stride, int width,
+                             int height, uint32_t* out_c, uint32_t* out_dotprod);
+#ifdef __cplusplus
+}
+#endif

@@ -5,6 +5,7 @@
  * internal headers so struct/enum layouts always match the linked library.
  */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "definitions.h"
@@ -315,4 +316,163 @@ int mav1_ref_nz_ctx_2d_rows(const uint8_t* levels_wxh, int tx_size, int rows, in
         diff += out_c[i] != out_simd[i];
     }
     return diff;
+}
+
+/* ---- Arm DotProd / NEON kernel comparisons added for the M4 speed audit ---- */
+#include "compute_mean.h"
+#include "compute_sad_c.h"
+#include "me_sad_calculation.h"
+
+#define MAV1_SAD_CASE(w, h)                                                                                  \
+    if (width == (w) && height == (h)) {                                                                     \
+        *out_c      = svt_aom_sad##w##x##h##_c(src, src_stride, ref, ref_stride);                             \
+        *out_dotprod = svt_aom_sad##w##x##h##_neon_dotprod(src, src_stride, ref, ref_stride);                 \
+        return 0;                                                                                            \
+    }
+
+int mav1_ref_sad_dotprod(const uint8_t* src, int src_stride, const uint8_t* ref, int ref_stride, int width,
+                         int height, uint32_t* out_c, uint32_t* out_dotprod) {
+    MAV1_SAD_CASE(128, 128)
+    MAV1_SAD_CASE(128, 64)
+    MAV1_SAD_CASE(64, 128)
+    MAV1_SAD_CASE(64, 64)
+    MAV1_SAD_CASE(64, 32)
+    MAV1_SAD_CASE(64, 16)
+    MAV1_SAD_CASE(32, 64)
+    MAV1_SAD_CASE(32, 32)
+    MAV1_SAD_CASE(32, 16)
+    MAV1_SAD_CASE(32, 8)
+    MAV1_SAD_CASE(16, 64)
+    MAV1_SAD_CASE(16, 32)
+    MAV1_SAD_CASE(16, 16)
+    MAV1_SAD_CASE(16, 8)
+    MAV1_SAD_CASE(16, 4)
+    return -1;
+}
+
+#define MAV1_SADX4D_CASE(w, h)                                                                               \
+    if (width == (w) && height == (h)) {                                                                     \
+        svt_aom_sad##w##x##h##x4d_c(src, src_stride, refs, ref_stride, out_c);                               \
+        svt_aom_sad##w##x##h##x4d_neon_dotprod(src, src_stride, refs, ref_stride, out_dotprod);              \
+        return 0;                                                                                            \
+    }
+
+int mav1_ref_sadx4d_dotprod(const uint8_t* src, int src_stride, const uint8_t* const refs[4], int ref_stride,
+                            int width, int height, uint32_t out_c[4], uint32_t out_dotprod[4]) {
+    MAV1_SADX4D_CASE(128, 128)
+    MAV1_SADX4D_CASE(128, 64)
+    MAV1_SADX4D_CASE(64, 128)
+    MAV1_SADX4D_CASE(64, 64)
+    MAV1_SADX4D_CASE(64, 32)
+    MAV1_SADX4D_CASE(64, 16)
+    MAV1_SADX4D_CASE(32, 64)
+    MAV1_SADX4D_CASE(32, 32)
+    MAV1_SADX4D_CASE(32, 16)
+    MAV1_SADX4D_CASE(32, 8)
+    MAV1_SADX4D_CASE(16, 64)
+    MAV1_SADX4D_CASE(16, 32)
+    MAV1_SADX4D_CASE(16, 16)
+    MAV1_SADX4D_CASE(16, 8)
+    MAV1_SADX4D_CASE(16, 4)
+    return -1;
+}
+
+int mav1_ref_compute_stats_dotprod(int wiener_win, const uint8_t* dgd, const uint8_t* src, int h_start, int h_end,
+                                   int v_start, int v_end, int dgd_stride, int src_stride, int64_t* M_c,
+                                   int64_t* H_c, int64_t* M_dp, int64_t* H_dp) {
+    if (wiener_win != 7 && wiener_win != 5) return -1;
+    const int w2 = wiener_win * wiener_win;
+    for (int i = 0; i < w2 * w2; ++i) {
+        H_c[i] = 0x1234567;
+        H_dp[i] = -0x7654321;
+    }
+    for (int i = 0; i < w2; ++i) {
+        M_c[i] = 0x12345;
+        M_dp[i] = -0x54321;
+    }
+    svt_av1_compute_stats_c(wiener_win, dgd, src, h_start, h_end, v_start, v_end, dgd_stride, src_stride, M_c, H_c);
+    svt_av1_compute_stats_neon_dotprod(
+        wiener_win, dgd, src, h_start, h_end, v_start, v_end, dgd_stride, src_stride, M_dp, H_dp);
+    int diff = 0;
+    for (int i = 0; i < w2; ++i) diff += (M_c[i] != M_dp[i]);
+    for (int i = 0; i < w2 * w2; ++i) diff += (H_c[i] != H_dp[i]);
+    return diff;
+}
+
+int mav1_ref_compute_mean_dotprod(uint8_t* block, int stride, int width, int height, uint64_t out[2]) {
+    const uint64_t mean_c  = svt_compute_mean_c(block, (uint32_t)stride, (uint32_t)width, (uint32_t)height);
+    const uint64_t mean_n  = svt_compute_mean_8x8_neon(block, (uint32_t)stride, (uint32_t)width, (uint32_t)height);
+    const uint64_t sq_c    = svt_compute_mean_squared_values_c(block, (uint32_t)stride, (uint32_t)width,
+                                                               (uint32_t)height);
+    const uint64_t sq_n    = svt_compute_mean_square_values_8x8_neon(block, (uint32_t)stride, (uint32_t)width,
+                                                                     (uint32_t)height);
+    out[0] = (mean_c != mean_n);
+    out[1] = (sq_c != sq_n);
+    return (int)(out[0] + out[1]);
+}
+
+int mav1_ref_initbuf_dotprod(uint32_t count128, uint32_t count32, uint32_t value) {
+    const uint32_t n = count128 * 4 + count32;
+    uint32_t*      a = (uint32_t*)malloc(sizeof(uint32_t) * (n + 8));
+    uint32_t*      b = (uint32_t*)malloc(sizeof(uint32_t) * (n + 8));
+    if (!a || !b) {
+        free(a);
+        free(b);
+        return -1;
+    }
+    for (uint32_t i = 0; i < n + 8; ++i) {
+        a[i] = 0xA5A5A5A5u;
+        b[i] = 0xA5A5A5A5u;
+    }
+    svt_initialize_buffer_32bits_c(a, count128, count32, value);
+    svt_initialize_buffer_32bits_neon(b, count128, count32, value);
+    int diff = 0;
+    for (uint32_t i = 0; i < n + 8; ++i) diff += (a[i] != b[i]);
+    free(a);
+    free(b);
+    return diff;
+}
+
+int mav1_ref_mem_compare(int size, int value, int mode) {
+    /* mode 0: svt_memcpy_neon vs libc memcpy; mode 1: svt_memset_neon vs libc memset */
+    const int n = size > 0 ? size : 1;
+    uint8_t*  a = (uint8_t*)malloc((size_t)n + 64);
+    uint8_t*  b = (uint8_t*)malloc((size_t)n + 64);
+    uint8_t*  src = (uint8_t*)malloc((size_t)n + 64);
+    if (!a || !b || !src) {
+        free(a);
+        free(b);
+        free(src);
+        return -1;
+    }
+    for (int i = 0; i < n + 64; ++i) {
+        src[i] = (uint8_t)(i * 37 + 11);
+        a[i]   = 0xA5;
+        b[i]   = 0xA5;
+    }
+    if (mode == 0) {
+        memcpy(a, src, (size_t)n);
+        svt_memcpy_neon(b, src, (size_t)n);
+    } else {
+        memset(a, value, (size_t)n);
+        svt_memset_neon(b, value, (size_t)n);
+    }
+    int diff = 0;
+    for (int i = 0; i < n + 64; ++i) diff += (a[i] != b[i]);
+    free(a);
+    free(b);
+    free(src);
+    return diff;
+}
+
+void svt_memcpy_neon(void* dst_ptr, void const* src_ptr, size_t size);
+void svt_memset_neon(void* dst_ptr, int c, size_t size);
+
+int mav1_ref_nxm_sad_dotprod(const uint8_t* src, int src_stride, const uint8_t* ref, int ref_stride, int width,
+                             int height, uint32_t* out_c, uint32_t* out_dotprod) {
+    *out_c = svt_nxm_sad_kernel_helper_c(src, (uint32_t)src_stride, ref, (uint32_t)ref_stride, (uint32_t)height,
+                                         (uint32_t)width);
+    *out_dotprod = svt_nxm_sad_kernel_helper_neon_dotprod(
+        src, (uint32_t)src_stride, ref, (uint32_t)ref_stride, (uint32_t)height, (uint32_t)width);
+    return 0;
 }
