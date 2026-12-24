@@ -1,0 +1,30 @@
+diff --git a/Source/API/svt_av2_enc.h b/Source/API/svt_av2_enc.h
+index d9a3dfd..9a43966 100644
+--- a/Source/API/svt_av2_enc.h
++++ b/Source/API/svt_av2_enc.h
+@@ -63,7 +63,7 @@ typedef enum ATTRIBUTE_PACKED {
+ } EncMode;
+ 
+ // Fastest preset currently supported. Faster presets are mapped to it with a warning.
+-#define SVT_AV2_MAX_SUPPORTED_PRESET ENC_M5
++#define SVT_AV2_MAX_SUPPORTED_PRESET ENC_M12
+ 
+ #define DEFAULT -1
+ 
+diff --git a/Source/Lib/Globals/enc_handle.c b/Source/Lib/Globals/enc_handle.c
+index 13b5e9f..b8187f0 100644
+--- a/Source/Lib/Globals/enc_handle.c
++++ b/Source/Lib/Globals/enc_handle.c
+@@ -4005,9 +4005,9 @@ static void copy_api_from_app(SequenceControlSet* scs, SvtAv2EncConfiguration* c
+         }
+     }
+ 
+-    else if (scs->static_config.enc_mode > ENC_M5) {
+-        SVT_WARN("Preset M%d is mapped to M5.\n", scs->static_config.enc_mode);
+-        scs->static_config.enc_mode = ENC_M5;
++    else if (scs->static_config.enc_mode > SVT_AV2_MAX_SUPPORTED_PRESET) {
++        SVT_WARN("Preset M%d is mapped to M%d.\n", scs->static_config.enc_mode, SVT_AV2_MAX_SUPPORTED_PRESET);
++        scs->static_config.enc_mode = SVT_AV2_MAX_SUPPORTED_PRESET;
+     }
+ 
+     ResolutionRange input_resolution;
